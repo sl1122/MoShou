@@ -784,6 +784,7 @@ namespace MoShou
         Snapshot snap;
         bool armed = false;
         Snapshot pending = null;
+        List<AbsorbEntry> pendingRestorable = null;
         bool busy = false;
 
         double bw, bh;
@@ -2755,6 +2756,11 @@ namespace MoShou
 
         void AnimateDotSnap(Ellipse e, double targetCx, double targetCy)
         {
+            AnimateDotSnapDelayed(e, targetCx, targetCy, 0);
+        }
+
+        void AnimateDotSnapDelayed(Ellipse e, double targetCx, double targetCy, int delayMs)
+        {
             double curL = Canvas.GetLeft(e);
             double curT = Canvas.GetTop(e);
             if (double.IsNaN(curL)) curL = targetCx - e.Width * 0.5;
@@ -2768,12 +2774,14 @@ namespace MoShou
             Canvas.SetLeft(e, toL);
             Canvas.SetTop(e, toT);
 
-            DoubleAnimation ax = new DoubleAnimation(curL, toL, TimeSpan.FromMilliseconds(220));
+            DoubleAnimation ax = new DoubleAnimation(curL, toL, TimeSpan.FromMilliseconds(240));
+            if (delayMs > 0) ax.BeginTime = TimeSpan.FromMilliseconds(delayMs);
             ax.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
             ax.FillBehavior = FillBehavior.Stop;
             e.BeginAnimation(Canvas.LeftProperty, ax);
 
-            DoubleAnimation ay = new DoubleAnimation(curT, toT, TimeSpan.FromMilliseconds(220));
+            DoubleAnimation ay = new DoubleAnimation(curT, toT, TimeSpan.FromMilliseconds(240));
+            if (delayMs > 0) ay.BeginTime = TimeSpan.FromMilliseconds(delayMs);
             ay.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
             ay.FillBehavior = FillBehavior.Stop;
             e.BeginAnimation(Canvas.TopProperty, ay);
@@ -2803,9 +2811,172 @@ namespace MoShou
             if (tStatus != null) tStatus.Text = "已重置全部布阵 · 桌面未做任何改动";
         }
 
-        // 安全将桌面文件/子文件夹移入目标桌面文件夹（防覆盖自动编号，绝不删文件）
-        static bool MoveDesktopItemIntoFolder(string srcDisplayName, string dstFolderName)
+        // ---------- 收纳账本（absorb_journal.json）：记录真实文件迁入路径，支持回溯时安全吐回桌面原位 ----------
+        class AbsorbEntry
         {
+            public string Time = "";
+            public string SrcName = "";
+            public string SrcPath = "";
+            public string DstPath = "";
+            public string FolderName = "";
+            public int OldX = 0;
+            public int OldY = 0;
+            public bool Restored = false;
+        }
+
+        static string JEsc(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "").Replace("\n", "");
+        }
+
+        static string JUnesc(string s)
+        {
+            if (s == null) return "";
+            return s.Replace("\\\"", "\"").Replace("\\\\", "\\");
+        }
+
+        static string JField(string obj, string key)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(
+                obj, "\"" + key + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            return m.Success ? JUnesc(m.Groups[1].Value) : "";
+        }
+
+        static int JInt(string obj, string key)
+        {
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(
+                obj, "\"" + key + "\"\\s*:\\s*(-?\\d+)");
+            int v = 0;
+            if (m.Success) int.TryParse(m.Groups[1].Value, out v);
+            return v;
+        }
+
+        static List<AbsorbEntry> LoadAbsorbJournal(string dataRoot)
+        {
+            List<AbsorbEntry> list = new List<AbsorbEntry>();
+            try
+            {
+                string p = System.IO.Path.Combine(dataRoot, "absorb_journal.json");
+                if (!File.Exists(p)) return list;
+                string txt = File.ReadAllText(p, System.Text.Encoding.UTF8);
+                System.Text.RegularExpressions.MatchCollection ms =
+                    System.Text.RegularExpressions.Regex.Matches(txt, "\\{([^}]*)\\}");
+                foreach (System.Text.RegularExpressions.Match m in ms)
+                {
+                    string o = m.Groups[1].Value;
+                    string sn = JField(o, "srcName");
+                    string dp = JField(o, "dstPath");
+                    if (sn.Length == 0 || dp.Length == 0) continue;
+                    AbsorbEntry e = new AbsorbEntry();
+                    e.Time = JField(o, "time");
+                    e.SrcName = sn;
+                    e.SrcPath = JField(o, "srcPath");
+                    e.DstPath = dp;
+                    e.FolderName = JField(o, "folderName");
+                    e.OldX = JInt(o, "oldX");
+                    e.OldY = JInt(o, "oldY");
+                    e.Restored = o.IndexOf("\"restored\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+                    list.Add(e);
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        static void SaveAbsorbJournal(string dataRoot, List<AbsorbEntry> list)
+        {
+            try
+            {
+                string p = System.IO.Path.Combine(dataRoot, "absorb_journal.json");
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                sb.AppendLine("[");
+                // 最多保留最近 120 条记录
+                int start = Math.Max(0, list.Count - 120);
+                for (int i = start; i < list.Count; i++)
+                {
+                    AbsorbEntry e = list[i];
+                    sb.Append("  {\"time\":\"").Append(JEsc(e.Time))
+                      .Append("\",\"srcName\":\"").Append(JEsc(e.SrcName))
+                      .Append("\",\"srcPath\":\"").Append(JEsc(e.SrcPath))
+                      .Append("\",\"dstPath\":\"").Append(JEsc(e.DstPath))
+                      .Append("\",\"folderName\":\"").Append(JEsc(e.FolderName))
+                      .Append("\",\"oldX\":").Append(e.OldX)
+                      .Append(",\"oldY\":").Append(e.OldY)
+                      .Append(",\"restored\":").Append(e.Restored ? "true" : "false")
+                      .Append(i + 1 < list.Count ? "}," : "}").AppendLine();
+                }
+                sb.AppendLine("]");
+                File.WriteAllText(p, sb.ToString(), System.Text.Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        static List<AbsorbEntry> FindRestorableAbsorbs(string dataRoot, Snapshot targetSnap, List<DeskIcon> live)
+        {
+            List<AbsorbEntry> found = new List<AbsorbEntry>();
+            if (targetSnap == null || targetSnap.Items == null) return found;
+            HashSet<string> liveNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (live != null) for (int i = 0; i < live.Count; i++) liveNames.Add(live[i].Name);
+            HashSet<string> targetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < targetSnap.Items.Count; i++) targetNames.Add(targetSnap.Items[i].Name);
+
+            List<AbsorbEntry> journal = LoadAbsorbJournal(dataRoot);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // 从最新记录倒序匹配
+            for (int i = journal.Count - 1; i >= 0; i--)
+            {
+                AbsorbEntry e = journal[i];
+                if (e.Restored || seen.Contains(e.SrcName)) continue;
+                if (!targetNames.Contains(e.SrcName) || liveNames.Contains(e.SrcName)) continue;
+                if (File.Exists(e.DstPath) || Directory.Exists(e.DstPath))
+                {
+                    seen.Add(e.SrcName);
+                    found.Add(e);
+                }
+            }
+            return found;
+        }
+
+        static bool RestoreAbsorbedItemToDesktop(AbsorbEntry entry)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.DstPath)) return false;
+            bool isFile = File.Exists(entry.DstPath);
+            bool isDir = Directory.Exists(entry.DstPath);
+            if (!isFile && !isDir) return false;
+
+            string desk = Ink.DesktopDir();
+            string target = !string.IsNullOrEmpty(entry.SrcPath)
+                ? entry.SrcPath
+                : System.IO.Path.Combine(desk, System.IO.Path.GetFileName(entry.DstPath));
+            string targetDir = System.IO.Path.GetDirectoryName(target);
+            if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir))
+                target = System.IO.Path.Combine(desk, System.IO.Path.GetFileName(entry.DstPath));
+
+            // 同名防覆盖保护，绝不覆盖现有文件
+            if (File.Exists(target) || Directory.Exists(target))
+            {
+                string dir = System.IO.Path.GetDirectoryName(target);
+                string stem = System.IO.Path.GetFileNameWithoutExtension(target);
+                string ext = System.IO.Path.GetExtension(target);
+                for (int k = 1; k < 100; k++)
+                {
+                    string cand = System.IO.Path.Combine(dir, stem + "_回溯" + k + ext);
+                    if (!File.Exists(cand) && !Directory.Exists(cand)) { target = cand; break; }
+                }
+            }
+
+            if (isFile) { File.Move(entry.DstPath, target); return true; }
+            if (isDir) { Directory.Move(entry.DstPath, target); return true; }
+            return false;
+        }
+
+        // 安全将桌面文件/子文件夹移入目标桌面文件夹（防覆盖自动编号，绝不删文件，并返回源/目标完整路径供账本记录）
+        static bool MoveDesktopItemIntoFolder(string srcDisplayName, string dstFolderName,
+                                              out string actualSrcPath, out string actualDstPath)
+        {
+            actualSrcPath = "";
+            actualDstPath = "";
             string desk = Ink.DesktopDir();
             string srcPath = Ink.ResolveRealPath(srcDisplayName, desk);
             string dstDir = Ink.ResolveRealPath(dstFolderName, desk);
@@ -2826,6 +2997,8 @@ namespace MoShou
                 }
             }
 
+            actualSrcPath = srcPath;
+            actualDstPath = target;
             if (File.Exists(srcPath)) { File.Move(srcPath, target); return true; }
             if (Directory.Exists(srcPath)) { Directory.Move(srcPath, target); return true; }
             return false;
@@ -2856,20 +3029,36 @@ namespace MoShou
                 Snapshot before = Engine.Capture("布阵前 " + DateTime.Now.ToString("HH:mm"));
                 Engine.Backup(root, before);
 
-                // 1. 执行收纳进文件夹（仅针对用户显式确认的收纳项）
+                // 1. 执行收纳进文件夹（仅针对用户显式确认的收纳项，并写入 absorb_journal.json 支持日后回溯吐回）
                 int absorbedOk = 0;
                 if (absorbOps.Count > 0)
                 {
                     Ink.ResetIndex();
+                    List<AbsorbEntry> journal = LoadAbsorbJournal(root);
+                    string nowTs = Engine.Today();
                     for (int i = 0; i < absorbOps.Count; i++)
                     {
                         try
                         {
-                            if (MoveDesktopItemIntoFolder(absorbOps[i].SrcName, absorbOps[i].FolderName))
+                            string sPath, dPath;
+                            if (MoveDesktopItemIntoFolder(absorbOps[i].SrcName, absorbOps[i].FolderName, out sPath, out dPath))
+                            {
                                 absorbedOk++;
+                                AbsorbEntry je = new AbsorbEntry();
+                                je.Time = nowTs;
+                                je.SrcName = absorbOps[i].SrcName;
+                                je.SrcPath = sPath;
+                                je.DstPath = dPath;
+                                je.FolderName = absorbOps[i].FolderName;
+                                je.OldX = (int)Math.Round(boardGx0 + absorbOps[i].OldCA * boardGdx);
+                                je.OldY = (int)Math.Round(boardGy0 + absorbOps[i].OldRA * boardGdy);
+                                je.Restored = false;
+                                journal.Add(je);
+                            }
                         }
                         catch { }
                     }
+                    if (absorbedOk > 0) SaveAbsorbJournal(root, journal);
                     System.Threading.Thread.Sleep(240);
                 }
 
@@ -3090,13 +3279,14 @@ namespace MoShou
             presetLbl.Margin = new Thickness(0, 0, 6, 0);
             presetRow.Children.Add(presetLbl);
 
-            string[] pKeys = { "work_zone", "quad_zone", "left_zone" };
-            string[] pNames = { "效率分治", "四隅六区", "左翼精排" };
+            string[] pKeys = { "work_zone", "quad_zone", "left_zone", "fill_gaps" };
+            string[] pNames = { "效率分治", "四隅六区", "左翼精排", "轻补位" };
             string[] pTips =
             {
                 "内置语义分区：左侧系统/办公/通讯（微信QQ等），右侧归档与影音游戏，中央留白",
                 "内置语义分区：左上系统办公、左下通讯、右上资料归档、右下影音与游戏，最适配 2K/4K 屏",
-                "内置语义分区：按系统→通讯→办公→影音→游戏→归档六大分区齐整排于左翼"
+                "内置语义分区：按系统→通讯→办公→影音→游戏→归档六大分区齐整排于左翼",
+                "局部列内补位：仅顺滑上移填补因删文件或收纳进文件夹留下的列内小空洞，绝不跨列打乱原格局"
             };
             for (int pi = 0; pi < pKeys.Length; pi++)
             {
@@ -3128,7 +3318,11 @@ namespace MoShou
                     pChip.BorderBrush = Ink.Br(Ink.Hair());
                     pTx.Foreground = Ink.Br(Ink.Fg2());
                 };
-                pChip.MouseLeftButtonUp += delegate { ApplyLayoutPreset(pk); };
+                pChip.MouseLeftButtonUp += delegate
+                {
+                    if (pk == "fill_gaps") FillColumnGaps();
+                    else ApplyLayoutPreset(pk);
+                };
                 presetRow.Children.Add(pChip);
             }
             Grid.SetColumn(presetRow, 0);
@@ -3393,6 +3587,91 @@ namespace MoShou
                     zSummary.Add(ZoneLabel(zKeys[i]) + zCounts[zKeys[i]]);
             if (tStatus != null)
                 tStatus.Text = ResolutionTag() + " · " + sName + "（" + string.Join(" / ", zSummary.ToArray()) + "）· 点「应用布阵」生效，Ctrl+Z 撤回";
+        }
+
+        // 局部列内轻补位：仅顺滑填补因删文件或拖入文件夹留下的列内 1~2 格空洞，绝不跨列拉扯、不破坏四隅/左右翼原格局
+        void FillColumnGaps()
+        {
+            if (busy || dots.Count == 0 || shown.Count == 0) return;
+            if (historyOverlay != null && historyOverlay.Visibility == Visibility.Visible) CloseHistory(true);
+
+            // 按列分组所有未收纳棋子
+            Dictionary<int, List<int>> byCol = new Dictionary<int, List<int>>();
+            for (int i = 0; i < dots.Count; i++)
+            {
+                if (absorbedIndices.Contains(i)) continue;
+                int c = dotGridC[i];
+                if (!byCol.ContainsKey(c)) byCol[c] = new List<int>();
+                byCol[c].Add(i);
+            }
+
+            List<int> oldC = new List<int>(dotGridC);
+            List<int> oldR = new List<int>(dotGridR);
+            List<int> movedDots = new List<int>();
+            List<int> movedToR = new List<int>();
+            List<Point> filledGaps = new List<Point>();
+
+            foreach (KeyValuePair<int, List<int>> kv in byCol)
+            {
+                int col = kv.Key;
+                List<int> colList = kv.Value;
+                if (colList.Count == 0) continue;
+                colList.Sort(delegate (int a, int b) { return dotGridR[a].CompareTo(dotGridR[b]); });
+
+                // 若列首仅空 1 格（首行被删/被收纳）且该列有 >=2 项，从第 0 行起补；否则保留顶部大片有意留白（如四隅底部区）
+                int curTargetR = (dotGridR[colList[0]] == boardRi0 + 1 && colList.Count >= 2)
+                    ? boardRi0
+                    : dotGridR[colList[0]];
+
+                for (int k = 0; k < colList.Count; k++)
+                {
+                    int idx = colList[k];
+                    int r = dotGridR[idx];
+                    if (k > 0)
+                    {
+                        int prevOrigR = dotGridR[colList[k - 1]];
+                        int gap = r - prevOrigR - 1;
+                        // 超过 2 格的大空档视为用户有意分区留白，原位保留不强行拉拢
+                        if (gap >= 3) curTargetR = r;
+                    }
+                    if (r > curTargetR)
+                    {
+                        filledGaps.Add(new Point(CellToX(col), CellToY(curTargetR)));
+                        movedDots.Add(idx);
+                        movedToR.Add(curTargetR);
+                    }
+                    curTargetR++;
+                }
+            }
+
+            if (movedDots.Count == 0)
+            {
+                if (tStatus != null) tStatus.Text = "当前各列均无小空洞，无需补位";
+                return;
+            }
+
+            EnsureDraftInitialized();
+            // 逐行波浪延迟 38ms 顺滑上移补洞，并绽放淡墨补位水痕
+            for (int i = 0; i < movedDots.Count; i++)
+            {
+                int idx = movedDots[i];
+                int nr = movedToR[i];
+                int col = dotGridC[idx];
+                dotGridR[idx] = nr;
+                shown[idx].X = (int)Math.Round(boardGx0 + col * boardGdx);
+                shown[idx].Y = (int)Math.Round(boardGy0 + nr * boardGdy);
+                int delay = (i % 10) * 38;
+                AnimateDotSnapDelayed(dots[idx], CellToX(col), CellToY(nr), delay);
+                if (i < 12) SpawnWetRing(dots[idx], delay + 140, 0.30);
+            }
+            for (int g = 0; g < Math.Min(filledGaps.Count, 8); g++)
+                SpawnUndoGhostRing(filledGaps[g].X, filledGaps[g].Y);
+
+            DraftOp batch = new DraftOp { IsBatch = true, BatchOldC = oldC, BatchOldR = oldR };
+            draftStack.Push(batch);
+            UpdateDraftButtons();
+            if (tStatus != null)
+                tStatus.Text = "列内轻补位 · 已平滑上移 " + movedDots.Count + " 项填补空洞（未改原格局）· 点「应用布阵」生效，Ctrl+Z 撤回";
         }
 
         // ---------- 按钮 ----------
@@ -5614,6 +5893,85 @@ namespace MoShou
             });
         }
 
+        // 专属动效：文件从目标文件夹吐出并弧线归回桌面原格位（目标文件夹亮起石绿脉动环，归巢棋子自文件夹位置破墨飞回原交点）
+        void AnimRestoreFromFolder(List<AbsorbEntry> restoredList)
+        {
+            if (restoredList == null || restoredList.Count == 0 || dots.Count == 0)
+            {
+                AnimRestore();
+                return;
+            }
+            wetLayer.Children.Clear();
+            sweepLayer.Children.Clear();
+            FadeGrid(1.0, 2.4, 220);
+
+            // 建立名称到棋盘索引的映射
+            Dictionary<string, int> nameToIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < shown.Count && i < dots.Count; i++)
+                if (!nameToIdx.ContainsKey(shown[i].Name)) nameToIdx[shown[i].Name] = i;
+
+            for (int r = 0; r < restoredList.Count; r++)
+            {
+                AbsorbEntry ent = restoredList[r];
+                int dstIdx;
+                if (!nameToIdx.TryGetValue(ent.SrcName, out dstIdx)) continue;
+                Ellipse dstDot = dots[dstIdx];
+                double toCx = Canvas.GetLeft(dstDot) + dstDot.Width * 0.5;
+                double toCy = Canvas.GetTop(dstDot) + dstDot.Height * 0.5;
+
+                // 寻找源文件夹当前在棋盘上的坐标
+                double fromCx = bw * 0.5, fromCy = bh * 0.5;
+                int folderIdx;
+                if (nameToIdx.TryGetValue(ent.FolderName, out folderIdx))
+                {
+                    Ellipse fDot = dots[folderIdx];
+                    fromCx = Canvas.GetLeft(fDot) + fDot.Width * 0.5;
+                    fromCy = Canvas.GetTop(fDot) + fDot.Height * 0.5;
+                    ScaleTo(fDot, 1.38, 160);
+                    int capF = folderIdx;
+                    Pause(240, delegate { if (capF < dots.Count) ScaleTo(dots[capF], 1.0, 220); });
+                    SpawnWetRing(fDot, r * 70, 0.52);
+                }
+
+                // 归巢棋子从文件夹位置飞向原交点
+                int dly = 80 + r * 75;
+                double fromL = fromCx - dstDot.Width * 0.5;
+                double fromT = fromCy - dstDot.Height * 0.5;
+                double toL = toCx - dstDot.Width * 0.5;
+                double toT = toCy - dstDot.Height * 0.5;
+
+                dstDot.BeginAnimation(Canvas.LeftProperty, null);
+                dstDot.BeginAnimation(Canvas.TopProperty, null);
+                Canvas.SetLeft(dstDot, toL);
+                Canvas.SetTop(dstDot, toT);
+
+                DoubleAnimation ax = new DoubleAnimation(fromL, toL, TimeSpan.FromMilliseconds(460));
+                ax.BeginTime = TimeSpan.FromMilliseconds(dly);
+                ax.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                ax.FillBehavior = FillBehavior.Stop;
+                dstDot.BeginAnimation(Canvas.LeftProperty, ax);
+
+                DoubleAnimation ay = new DoubleAnimation(fromT, toT, TimeSpan.FromMilliseconds(460));
+                ay.BeginTime = TimeSpan.FromMilliseconds(dly);
+                ay.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                ay.FillBehavior = FillBehavior.Stop;
+                dstDot.BeginAnimation(Canvas.TopProperty, ay);
+
+                DoubleAnimation op = new DoubleAnimation(0.15, 1.0, TimeSpan.FromMilliseconds(280));
+                op.BeginTime = TimeSpan.FromMilliseconds(dly);
+                op.FillBehavior = FillBehavior.Stop;
+                dstDot.BeginAnimation(UIElement.OpacityProperty, op);
+
+                SpawnWetRing(dstDot, dly + 360, 0.44);
+            }
+
+            Pause(1050, delegate
+            {
+                FadeGrid(2.4, 1.0, 320);
+                wetLayer.Children.Clear();
+            });
+        }
+
         void DoRestore()
         {
             if (busy) return;
@@ -5623,7 +5981,8 @@ namespace MoShou
             busy = true;
             if (!armed)
             {
-                if (tStatus != null) tStatus.Text = "正在比对桌面布局…";
+                if (tStatus != null) tStatus.Text = "正在比对桌面布局与收纳账本…";
+                string dataRoot = root;
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
                     try
@@ -5631,20 +5990,31 @@ namespace MoShou
                         List<DeskIcon> cur = Desk.Scan();
                         ScreenState sc = Desk.GetScreen();
                         DiffResult diff = Engine.Diff(s, cur, sc);
+                        List<AbsorbEntry> restorable = FindRestorableAbsorbs(dataRoot, s, cur);
                         Dispatcher.BeginInvoke(new Action(delegate
                         {
                             busy = false;
-                            if (diff.MoveIndices.Count == 0 && diff.NewOnes.Count == 0)
+                            if (diff.MoveIndices.Count == 0 && diff.NewOnes.Count == 0 && restorable.Count == 0)
                             {
                                 if (tStatus != null) tStatus.Text = "已与记忆一致，无需改动";
                                 AnimRestore();
                                 return;
                             }
                             pending = s;
+                            pendingRestorable = restorable;
                             armed = true;
-                            btnRestore.Label.Text = "确认归位 (" + diff.MoveIndices.Count + ")";
+                            if (restorable.Count > 0)
+                            {
+                                btnRestore.Label.Text = "确认归位 (含吐回" + restorable.Count + ")";
+                                if (tStatus != null)
+                                    tStatus.Text = "需移动 " + diff.MoveIndices.Count + " 项 · 另有 " + restorable.Count + " 项可从文件夹回溯至桌面 · 再点确认";
+                            }
+                            else
+                            {
+                                btnRestore.Label.Text = "确认归位 (" + diff.MoveIndices.Count + ")";
+                                if (tStatus != null) tStatus.Text = "需移动 " + diff.MoveIndices.Count + " 项 · 再点确认（Esc 取消）";
+                            }
                             btnRestore.SetPrimary(true);
-                            if (tStatus != null) tStatus.Text = "需移动 " + diff.MoveIndices.Count + " 项 · 再点确认（Esc 取消）";
                         }));
                     }
                     catch (Exception ex)
@@ -5660,18 +6030,64 @@ namespace MoShou
                 return;
             }
 
-            // 二次确认：后台执行 Engine.Apply（含 6 轮 Sleep 迭代），绝不卡死按钮与窗口动画
+            // 二次确认：若检测到曾由墨守收纳进文件夹的文件，先显式询问是否一并移回桌面原位
             Snapshot snapToApply = pending;
+            List<AbsorbEntry> toRestoreAbs = pendingRestorable;
             pending = null;
+            pendingRestorable = null;
             armed = false;
+
+            bool restoreFromFolders = false;
+            if (toRestoreAbs != null && toRestoreAbs.Count > 0)
+            {
+                string sample = "「" + toRestoreAbs[0].SrcName + "」←「" + toRestoreAbs[0].FolderName + "」";
+                if (toRestoreAbs.Count > 1) sample += " 等 " + toRestoreAbs.Count + " 项";
+                MessageBoxResult cf = MessageBox.Show(
+                    "检测到有 " + toRestoreAbs.Count + " 个文件此前由墨守收纳进文件夹（" + sample + "）。\n\n" +
+                    "是否一并将它们安全移回桌面，并精准归位到原坐标？（已有同名文件时会自动重命名防覆盖，绝不删文件）",
+                    "从文件夹回溯文件", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                restoreFromFolders = (cf == MessageBoxResult.Yes);
+            }
+
             btnRestore.Label.Text = "归位中…";
             btnRestore.SetPrimary(false);
-            if (tStatus != null) tStatus.Text = "正在将图标归回原位…";
+            if (tStatus != null) tStatus.Text = restoreFromFolders ? "正在从文件夹吐回文件并协调归位…" : "正在将图标归回原位…";
+            string workRoot = root;
 
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
+                    List<AbsorbEntry> restoredDone = new List<AbsorbEntry>();
+                    if (restoreFromFolders && toRestoreAbs != null && toRestoreAbs.Count > 0)
+                    {
+                        List<AbsorbEntry> journal = LoadAbsorbJournal(workRoot);
+                        for (int i = 0; i < toRestoreAbs.Count; i++)
+                        {
+                            try
+                            {
+                                if (RestoreAbsorbedItemToDesktop(toRestoreAbs[i]))
+                                {
+                                    restoredDone.Add(toRestoreAbs[i]);
+                                    for (int j = journal.Count - 1; j >= 0; j--)
+                                    {
+                                        if (!journal[j].Restored && journal[j].DstPath.Equals(toRestoreAbs[i].DstPath, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            journal[j].Restored = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        if (restoredDone.Count > 0)
+                        {
+                            SaveAbsorbJournal(workRoot, journal);
+                            System.Threading.Thread.Sleep(280);
+                        }
+                    }
+
                     bool blockedAuto = false;
                     int drift = 0;
                     int moved = ApplyDesktopExact(snapToApply, out blockedAuto, out drift);
@@ -5686,10 +6102,17 @@ namespace MoShou
                             return;
                         }
                         RefreshMeta();
-                        AnimRestore();
+                        DrawBoard();
+                        if (restoredDone.Count > 0)
+                            AnimRestoreFromFolder(restoredDone);
+                        else
+                            AnimRestore();
+
                         if (tStatus != null)
                         {
-                            if (moved <= 0) tStatus.Text = "已与记忆一致";
+                            if (restoredDone.Count > 0)
+                                tStatus.Text = "已从文件夹回溯 " + restoredDone.Count + " 项至桌面并协调归位（共移动 " + moved + " 项）";
+                            else if (moved <= 0) tStatus.Text = "已与记忆一致";
                             else if (drift > 0) tStatus.Text = "已归位 " + moved + " 项（仍有 " + drift + " 项受系统网格微调）";
                             else tStatus.Text = "已精准归位 · 共移动 " + moved + " 项";
                         }

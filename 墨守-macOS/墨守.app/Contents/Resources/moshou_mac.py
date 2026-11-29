@@ -382,7 +382,7 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/diff":
                 snap = load_snapshot(root)
                 if not snap or not snap.get("items"):
-                    self.send_json({"ok": False, "error": "还没有记忆，请先点击「落笔成记」"})
+                    self.send_json({"ok": False, "error": "还没有记忆，请先点击「落子成记」"})
                     return
                 live = scan_desktop()
                 by_name = {d["n"]: d for d in live}
@@ -391,16 +391,74 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                     cur = by_name.get(s["n"])
                     if cur and (abs(cur["x"] - s["x"]) > 2 or abs(cur["y"] - s["y"]) > 2):
                         move_count += 1
-                self.send_json({"ok": True, "moveCount": move_count})
+                # 检查收纳账本中是否有可从文件夹吐回桌面的文件
+                restorable = []
+                jpath = os.path.join(root, "absorb_journal.json")
+                if os.path.exists(jpath):
+                    try:
+                        with open(jpath, "r", encoding="utf-8") as jf:
+                            jlist = json.load(jf)
+                        tgt_names = {s["n"] for s in snap["items"]}
+                        seen_r = set()
+                        for ent in reversed(jlist):
+                            sn = ent.get("srcName", "")
+                            dp = ent.get("dstPath", "")
+                            if ent.get("restored") or not sn or sn in seen_r:
+                                continue
+                            if sn in tgt_names and sn not in by_name and dp and os.path.exists(dp):
+                                seen_r.add(sn)
+                                restorable.append({"srcName": sn, "folderName": ent.get("folderName", "")})
+                    except Exception:
+                        pass
+                self.send_json({"ok": True, "moveCount": move_count, "restorable": restorable})
                 return
 
             if path == "/api/restore":
                 snap = load_snapshot(root)
                 if not snap or not snap.get("items"):
-                    self.send_json({"ok": False, "error": "还没有记忆，请先点击「落笔成记」"})
+                    self.send_json({"ok": False, "error": "还没有记忆，请先点击「落子成记」"})
                     return
+                restored_list = []
+                if body.get("restoreAbsorbed") and IS_MAC:
+                    jpath = os.path.join(root, "absorb_journal.json")
+                    if os.path.exists(jpath):
+                        try:
+                            with open(jpath, "r", encoding="utf-8") as jf:
+                                jlist = json.load(jf)
+                            live_names = {d["n"] for d in scan_desktop()}
+                            tgt_names = {s["n"] for s in snap["items"]}
+                            desk = os.path.expanduser("~/Desktop")
+                            changed = False
+                            for ent in reversed(jlist):
+                                sn = ent.get("srcName", "")
+                                dp = ent.get("dstPath", "")
+                                if ent.get("restored") or sn not in tgt_names or sn in live_names:
+                                    continue
+                                if dp and os.path.exists(dp):
+                                    target = ent.get("srcPath") or os.path.join(desk, os.path.basename(dp))
+                                    if os.path.exists(target):
+                                        stem, ext = os.path.splitext(os.path.basename(target))
+                                        for k in range(1, 100):
+                                            cand = os.path.join(desk, f"{stem}_回溯{k}{ext}")
+                                            if not os.path.exists(cand):
+                                                target = cand
+                                                break
+                                    try:
+                                        shutil.move(dp, target)
+                                        ent["restored"] = True
+                                        changed = True
+                                        live_names.add(sn)
+                                        restored_list.append({"srcName": sn, "folderName": ent.get("folderName", "")})
+                                    except Exception:
+                                        pass
+                            if changed:
+                                with open(jpath, "w", encoding="utf-8") as jf:
+                                    json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
+                                time.sleep(0.28)
+                        except Exception:
+                            pass
                 moved = apply_desktop_positions(snap["items"])
-                self.send_json({"ok": True, "moved": moved})
+                self.send_json({"ok": True, "moved": moved, "restored": restored_list})
                 return
 
             if path == "/api/apply_draft":
@@ -425,8 +483,17 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                     }
                     save_snapshot(root, before_snap, backup=True)
 
-                    # 执行用户显式确认的「拖入文件夹收纳」（安全防覆盖编号，绝不删文件）
+                    # 执行用户显式确认的「拖入文件夹收纳」并记入 absorb_journal.json 支持日后回溯吐回
                     desk = os.path.expanduser("~/Desktop")
+                    jpath = os.path.join(root, "absorb_journal.json")
+                    jlist = []
+                    if os.path.exists(jpath):
+                        try:
+                            with open(jpath, "r", encoding="utf-8") as jf:
+                                jlist = json.load(jf)
+                        except Exception:
+                            jlist = []
+                    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     for ab in absorbs:
                         src_name = ab.get("src", "")
                         dst_folder = ab.get("folder", "")
@@ -446,9 +513,18 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                             try:
                                 shutil.move(src_p, target)
                                 absorbed_ok += 1
+                                jlist.append({
+                                    "time": now_ts, "srcName": src_name, "srcPath": src_p,
+                                    "dstPath": target, "folderName": dst_folder, "restored": False
+                                })
                             except Exception:
                                 pass
                     if absorbed_ok > 0:
+                        try:
+                            with open(jpath, "w", encoding="utf-8") as jf:
+                                json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
+                        except Exception:
+                            pass
                         time.sleep(0.25)
                     apply_desktop_positions(items)
                 next_snap = {
