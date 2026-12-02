@@ -3025,10 +3025,51 @@ namespace MoShou
             catch { }
         }
 
+        static bool TryParseSnapTime(string ts, out DateTime dt)
+        {
+            dt = DateTime.MinValue;
+            if (string.IsNullOrEmpty(ts)) return false;
+            string s = ts.Trim();
+            if (DateTime.TryParseExact(s, "yyyy-MM-dd HH:mm:ss",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out dt))
+                return true;
+            return DateTime.TryParse(s, out dt);
+        }
+
+        // 轮询等待桌面图标从 Explorer ListView 中消失或出现，避免固定 Sleep 导致异步刷新竞态
+        static bool WaitDesktopNamesState(HashSet<string> names, bool expectPresent, int maxWaitMs, int pollMs)
+        {
+            if (names == null || names.Count == 0) return true;
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                List<DeskIcon> live = Desk.Scan();
+                HashSet<string> liveSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < live.Count; i++) liveSet.Add(live[i].Name);
+
+                bool allMatched = true;
+                foreach (string nm in names)
+                {
+                    bool has = liveSet.Contains(nm);
+                    if (expectPresent ? !has : has) { allMatched = false; break; }
+                }
+                if (allMatched) return true;
+                if (sw.ElapsedMilliseconds >= maxWaitMs) return false;
+                System.Threading.Thread.Sleep(pollMs);
+            }
+        }
+
         static List<AbsorbEntry> FindRestorableAbsorbs(string dataRoot, Snapshot targetSnap, List<DeskIcon> live)
         {
             List<AbsorbEntry> found = new List<AbsorbEntry>();
             if (targetSnap == null || targetSnap.Items == null) return found;
+
+            // 仅当目标快照明确早于收纳发生时间（即回溯到收纳前的历史快照）时，才允许从文件夹吐回
+            DateTime snapDt;
+            bool hasSnapDt = TryParseSnapTime(targetSnap.SavedAt, out snapDt);
+            if (!hasSnapDt) return found;
+
             HashSet<string> liveNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (live != null) for (int i = 0; i < live.Count; i++) liveNames.Add(live[i].Name);
             HashSet<string> targetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3041,6 +3082,10 @@ namespace MoShou
             {
                 AbsorbEntry e = journal[i];
                 if (e.Restored || seen.Contains(e.SrcName)) continue;
+                DateTime absDt;
+                if (!TryParseSnapTime(e.Time, out absDt)) continue;
+                // 时间因果校验：快照时间必须严格早于收纳时间，杜绝收纳后的新快照点「归位」误触发吐出
+                if (snapDt >= absDt) continue;
                 if (!targetNames.Contains(e.SrcName) || liveNames.Contains(e.SrcName)) continue;
                 if (File.Exists(e.DstPath) || Directory.Exists(e.DstPath))
                 {
@@ -3051,8 +3096,9 @@ namespace MoShou
             return found;
         }
 
-        static bool RestoreAbsorbedItemToDesktop(AbsorbEntry entry)
+        static bool RestoreAbsorbedItemToDesktop(AbsorbEntry entry, out string restoredDisplayName)
         {
+            restoredDisplayName = entry != null ? entry.SrcName : "";
             if (entry == null || string.IsNullOrEmpty(entry.DstPath)) return false;
             bool isFile = File.Exists(entry.DstPath);
             bool isDir = Directory.Exists(entry.DstPath);
@@ -3067,6 +3113,7 @@ namespace MoShou
                 target = System.IO.Path.Combine(desk, System.IO.Path.GetFileName(entry.DstPath));
 
             // 同名防覆盖保护，绝不覆盖现有文件
+            bool renamed = false;
             if (File.Exists(target) || Directory.Exists(target))
             {
                 string dir = System.IO.Path.GetDirectoryName(target);
@@ -3075,12 +3122,28 @@ namespace MoShou
                 for (int k = 1; k < 100; k++)
                 {
                     string cand = System.IO.Path.Combine(dir, stem + "_回溯" + k + ext);
-                    if (!File.Exists(cand) && !Directory.Exists(cand)) { target = cand; break; }
+                    if (!File.Exists(cand) && !Directory.Exists(cand)) { target = cand; renamed = true; break; }
                 }
             }
 
-            if (isFile) { File.Move(entry.DstPath, target); return true; }
-            if (isDir) { Directory.Move(entry.DstPath, target); return true; }
+            if (isFile)
+            {
+                File.Move(entry.DstPath, target);
+                if (renamed)
+                {
+                    string ext = System.IO.Path.GetExtension(target);
+                    restoredDisplayName = ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+                        ? System.IO.Path.GetFileNameWithoutExtension(target)
+                        : System.IO.Path.GetFileName(target);
+                }
+                return true;
+            }
+            if (isDir)
+            {
+                Directory.Move(entry.DstPath, target);
+                if (renamed) restoredDisplayName = System.IO.Path.GetFileName(target);
+                return true;
+            }
             return false;
         }
 
@@ -3160,7 +3223,7 @@ namespace MoShou
         void ExecuteApplyDraft(List<DraftOp> absorbOps)
         {
             if (busy || !draftDirty) return;
-            busy = true;
+            BeginBusy("应用布阵");
             if (btnSave != null) btnSave.Label.Text = "布阵中…";
             if (tStatus != null)
                 tStatus.Text = (absorbOps != null && absorbOps.Count > 0)
@@ -3193,6 +3256,7 @@ namespace MoShou
 
                     // 1. 执行收纳进文件夹（仅针对用户显式确认的收纳项，并写入 absorb_journal.json 支持日后回溯吐回）
                     int absorbedOk = 0;
+                    HashSet<string> absorbedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     if (opsCopy.Count > 0)
                     {
                         Ink.ResetIndex();
@@ -3206,6 +3270,7 @@ namespace MoShou
                                 if (MoveDesktopItemIntoFolder(opsCopy[i].SrcName, opsCopy[i].FolderName, out sPath, out dPath))
                                 {
                                     absorbedOk++;
+                                    absorbedNames.Add(opsCopy[i].SrcName);
                                     AbsorbEntry je = new AbsorbEntry();
                                     je.Time = nowTs;
                                     je.SrcName = opsCopy[i].SrcName;
@@ -3220,8 +3285,12 @@ namespace MoShou
                             }
                             catch { }
                         }
-                        if (absorbedOk > 0) SaveAbsorbJournal(workRoot, journal);
-                        System.Threading.Thread.Sleep(220);
+                        if (absorbedOk > 0)
+                        {
+                            SaveAbsorbJournal(workRoot, journal);
+                            // 轮询等待 Explorer 真正把已移走的文件图标从桌面撤掉（最长 1800ms），避免回扫残留畸形坐标
+                            WaitDesktopNamesState(absorbedNames, false, 1800, 120);
+                        }
                     }
 
                     // 2. 应用剩余桌面图标坐标布阵
@@ -3253,13 +3322,22 @@ namespace MoShou
                             UpdateDraftButtons();
                             if (tStatus != null)
                                 tStatus.Text = "桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选「自动排列图标」后再试";
-                            busy = false;
+                            EndBusy();
                         }));
                         return;
                     }
 
-                    // 落位后回扫真实桌面坐标，确保棋盘显示与真实桌面 100% 严丝合缝
+                    // 落位后回扫真实桌面坐标，并强制剔除本次已收纳项（兜底防止 Explorer 极端延迟导致快照残留）
                     Snapshot actual = Engine.Capture(nextSnap.Note);
+                    if (absorbedNames.Count > 0 && actual != null && actual.Items != null)
+                    {
+                        for (int i = actual.Items.Count - 1; i >= 0; i--)
+                        {
+                            if (absorbedNames.Contains(actual.Items[i].Name))
+                                actual.Items.RemoveAt(i);
+                        }
+                        actual.Count = actual.Items.Count;
+                    }
                     JsonStore.Save(System.IO.Path.Combine(workRoot, "layout_snapshot.json"), actual);
                     Engine.Backup(workRoot, actual);
 
@@ -3275,7 +3353,7 @@ namespace MoShou
                                 ? ("已收纳 " + absorbedOk + " 项入文件夹并精准布阵（移动 " + moved + " 项）")
                                 : ("已精准应用棋盘布阵 · 移动 " + moved + " 项（原布局已留底）");
                         }
-                        busy = false;
+                        EndBusy();
                     }));
                 }
                 catch (Exception ex)
@@ -3284,7 +3362,7 @@ namespace MoShou
                     {
                         UpdateDraftButtons();
                         if (tStatus != null) tStatus.Text = "应用布阵失败 · " + ex.Message;
-                        busy = false;
+                        EndBusy();
                     }));
                 }
             });
@@ -7501,6 +7579,8 @@ namespace MoShou
                 try
                 {
                     List<AbsorbEntry> restoredDone = new List<AbsorbEntry>();
+                    HashSet<string> expectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, DeskIcon> extraRestoreCoords = new Dictionary<string, DeskIcon>(StringComparer.OrdinalIgnoreCase);
                     if (restoreFromFolders && toRestoreAbs != null && toRestoreAbs.Count > 0)
                     {
                         List<AbsorbEntry> journal = LoadAbsorbJournal(workRoot);
@@ -7508,9 +7588,27 @@ namespace MoShou
                         {
                             try
                             {
-                                if (RestoreAbsorbedItemToDesktop(toRestoreAbs[i]))
+                                string actualDispName;
+                                if (RestoreAbsorbedItemToDesktop(toRestoreAbs[i], out actualDispName))
                                 {
                                     restoredDone.Add(toRestoreAbs[i]);
+                                    if (!string.IsNullOrEmpty(actualDispName)) expectedNames.Add(actualDispName);
+                                    if (!string.IsNullOrEmpty(actualDispName) &&
+                                        !actualDispName.Equals(toRestoreAbs[i].SrcName, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        // 若触发防覆盖重命名，按原记录坐标（或账本 OldX/OldY）补位
+                                        int tx = toRestoreAbs[i].OldX, ty = toRestoreAbs[i].OldY;
+                                        for (int k = 0; k < snapToApply.Items.Count; k++)
+                                        {
+                                            if (snapToApply.Items[k].Name.Equals(toRestoreAbs[i].SrcName, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                tx = snapToApply.Items[k].X;
+                                                ty = snapToApply.Items[k].Y;
+                                                break;
+                                            }
+                                        }
+                                        extraRestoreCoords[actualDispName] = new DeskIcon { Name = actualDispName, X = tx, Y = ty };
+                                    }
                                     for (int j = journal.Count - 1; j >= 0; j--)
                                     {
                                         if (!journal[j].Restored && journal[j].DstPath.Equals(toRestoreAbs[i].DstPath, StringComparison.OrdinalIgnoreCase))
@@ -7526,13 +7624,35 @@ namespace MoShou
                         if (restoredDone.Count > 0)
                         {
                             SaveAbsorbJournal(workRoot, journal);
-                            System.Threading.Thread.Sleep(280);
+                            // 轮询等待 Explorer 把刚移回桌面的图标真正创建进 ListView（最长 2500ms），再写入精确坐标
+                            WaitDesktopNamesState(expectedNames, true, 2500, 150);
                         }
+                    }
+
+                    Snapshot effectiveSnap = snapToApply;
+                    if (extraRestoreCoords.Count > 0)
+                    {
+                        effectiveSnap = new Snapshot();
+                        effectiveSnap.SavedAt = snapToApply.SavedAt;
+                        effectiveSnap.Note = snapToApply.Note;
+                        effectiveSnap.ScreenW = snapToApply.ScreenW;
+                        effectiveSnap.ScreenH = snapToApply.ScreenH;
+                        effectiveSnap.Scale = snapToApply.Scale;
+                        effectiveSnap.LogicalW = snapToApply.LogicalW;
+                        effectiveSnap.LogicalH = snapToApply.LogicalH;
+                        effectiveSnap.GridX0 = snapToApply.GridX0;
+                        effectiveSnap.GridDx = snapToApply.GridDx;
+                        effectiveSnap.GridY0 = snapToApply.GridY0;
+                        effectiveSnap.GridDy = snapToApply.GridDy;
+                        effectiveSnap.GridRows = snapToApply.GridRows;
+                        for (int k = 0; k < snapToApply.Items.Count; k++) effectiveSnap.Items.Add(snapToApply.Items[k]);
+                        foreach (KeyValuePair<string, DeskIcon> kv in extraRestoreCoords) effectiveSnap.Items.Add(kv.Value);
+                        effectiveSnap.Count = effectiveSnap.Items.Count;
                     }
 
                     bool blockedAuto = false;
                     int drift = 0;
-                    int moved = ApplyDesktopExact(snapToApply, out blockedAuto, out drift);
+                    int moved = ApplyDesktopExact(effectiveSnap, out blockedAuto, out drift);
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         btnRestore.Label.Text = "归位";

@@ -212,6 +212,33 @@ def apply_desktop_positions(items):
     return len(items)
 
 
+def _parse_snap_time(ts):
+    if not ts:
+        return None
+    s = str(ts).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(s, fmt)
+        except Exception:
+            pass
+    return None
+
+
+def _wait_desktop_names_state(names, expect_present, max_wait=2.2, poll=0.15):
+    if not IS_MAC or not names:
+        return True
+    deadline = time.time() + max_wait
+    target_set = set(names)
+    while True:
+        live_set = {d["n"] for d in scan_desktop()}
+        ok = all((nm in live_set) if expect_present else (nm not in live_set) for nm in target_set)
+        if ok:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(poll)
+
+
 def load_snapshot(root):
     p = os.path.join(root, "layout_snapshot.json")
     if not os.path.exists(p):
@@ -398,16 +425,21 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                     try:
                         with open(jpath, "r", encoding="utf-8") as jf:
                             jlist = json.load(jf)
+                        snap_dt = _parse_snap_time(snap.get("savedAt", ""))
                         tgt_names = {s["n"] for s in snap["items"]}
                         seen_r = set()
-                        for ent in reversed(jlist):
-                            sn = ent.get("srcName", "")
-                            dp = ent.get("dstPath", "")
-                            if ent.get("restored") or not sn or sn in seen_r:
-                                continue
-                            if sn in tgt_names and sn not in by_name and dp and os.path.exists(dp):
-                                seen_r.add(sn)
-                                restorable.append({"srcName": sn, "folderName": ent.get("folderName", "")})
+                        if snap_dt is not None:
+                            for ent in reversed(jlist):
+                                sn = ent.get("srcName", "")
+                                dp = ent.get("dstPath", "")
+                                if ent.get("restored") or not sn or sn in seen_r:
+                                    continue
+                                abs_dt = _parse_snap_time(ent.get("time", ""))
+                                if abs_dt is None or snap_dt >= abs_dt:
+                                    continue
+                                if sn in tgt_names and sn not in by_name and dp and os.path.exists(dp):
+                                    seen_r.add(sn)
+                                    restorable.append({"srcName": sn, "folderName": ent.get("folderName", "")})
                     except Exception:
                         pass
                 self.send_json({"ok": True, "moveCount": move_count, "restorable": restorable})
@@ -419,45 +451,58 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "还没有记忆，请先点击「落子成记」"})
                     return
                 restored_list = []
+                extra_coords = []
                 if body.get("restoreAbsorbed") and IS_MAC:
                     jpath = os.path.join(root, "absorb_journal.json")
-                    if os.path.exists(jpath):
+                    snap_dt = _parse_snap_time(snap.get("savedAt", ""))
+                    if os.path.exists(jpath) and snap_dt is not None:
                         try:
                             with open(jpath, "r", encoding="utf-8") as jf:
                                 jlist = json.load(jf)
                             live_names = {d["n"] for d in scan_desktop()}
-                            tgt_names = {s["n"] for s in snap["items"]}
+                            tgt_map = {s["n"]: s for s in snap["items"]}
                             desk = os.path.expanduser("~/Desktop")
                             changed = False
+                            expected_names = []
                             for ent in reversed(jlist):
                                 sn = ent.get("srcName", "")
                                 dp = ent.get("dstPath", "")
-                                if ent.get("restored") or sn not in tgt_names or sn in live_names:
+                                if ent.get("restored") or sn not in tgt_map or sn in live_names:
+                                    continue
+                                abs_dt = _parse_snap_time(ent.get("time", ""))
+                                if abs_dt is None or snap_dt >= abs_dt:
                                     continue
                                 if dp and os.path.exists(dp):
                                     target = ent.get("srcPath") or os.path.join(desk, os.path.basename(dp))
+                                    renamed = False
                                     if os.path.exists(target):
                                         stem, ext = os.path.splitext(os.path.basename(target))
                                         for k in range(1, 100):
                                             cand = os.path.join(desk, f"{stem}_回溯{k}{ext}")
                                             if not os.path.exists(cand):
                                                 target = cand
+                                                renamed = True
                                                 break
                                     try:
                                         shutil.move(dp, target)
                                         ent["restored"] = True
                                         changed = True
                                         live_names.add(sn)
+                                        actual_nm = os.path.basename(target) if renamed else sn
+                                        expected_names.append(actual_nm)
+                                        if renamed and sn in tgt_map:
+                                            extra_coords.append({"n": actual_nm, "x": tgt_map[sn]["x"], "y": tgt_map[sn]["y"]})
                                         restored_list.append({"srcName": sn, "folderName": ent.get("folderName", "")})
                                     except Exception:
                                         pass
                             if changed:
                                 with open(jpath, "w", encoding="utf-8") as jf:
                                     json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
-                                time.sleep(0.28)
+                                _wait_desktop_names_state(expected_names, True, max_wait=2.5, poll=0.15)
                         except Exception:
                             pass
-                moved = apply_desktop_positions(snap["items"])
+                apply_list = list(snap["items"]) + extra_coords
+                moved = apply_desktop_positions(apply_list)
                 self.send_json({"ok": True, "moved": moved, "restored": restored_list})
                 return
 
@@ -494,6 +539,7 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                         except Exception:
                             jlist = []
                     now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    absorbed_names = set()
                     for ab in absorbs:
                         src_name = ab.get("src", "")
                         dst_folder = ab.get("folder", "")
@@ -513,6 +559,7 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                             try:
                                 shutil.move(src_p, target)
                                 absorbed_ok += 1
+                                absorbed_names.add(src_name)
                                 jlist.append({
                                     "time": now_ts, "srcName": src_name, "srcPath": src_p,
                                     "dstPath": target, "folderName": dst_folder, "restored": False
@@ -525,7 +572,8 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                                 json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
                         except Exception:
                             pass
-                        time.sleep(0.25)
+                        _wait_desktop_names_state(absorbed_names, False, max_wait=1.8, poll=0.12)
+                        items = [it for it in items if it.get("n") not in absorbed_names]
                     apply_desktop_positions(items)
                 next_snap = {
                     "savedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
