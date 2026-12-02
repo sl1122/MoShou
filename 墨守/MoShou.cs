@@ -736,6 +736,34 @@ namespace MoShou
         Border dirOverlay;
         TextBlock dirDataTxt, dirExeTxt, dirMemTxt;
         Border guideOverlay;
+        Border presetHintCard;
+        Canvas presetHintGlyph;
+        TextBlock presetHintTitle, presetHintTag, presetHintBody;
+        Grid confirmOverlay;
+        Border confirmCard;
+        ScaleTransform confirmCardScale;
+        Ellipse confirmDot;
+        TextBlock confirmTitleTxt, confirmBodyTxt, confirmDetailTxt, confirmNoteTxt;
+        Border confirmDetailBox;
+        Border confirmInputBox;
+        TextBox confirmInputTxt;
+        TextBlock confirmOkTxt, confirmCancelTxt;
+        Action<bool> confirmCallback = null;
+        Action<bool, string> promptCallback = null;
+        bool confirmIsPrompt = false;
+        string promptDefaultName = "";
+        class HistoryCacheItem
+        {
+            public bool IsPinned;
+            public string FilePath;
+            public string Ts;
+            public string DisplayName;
+            public string Label;
+            public Snapshot Snap;
+        }
+        List<HistoryCacheItem> pinnedCache = new List<HistoryCacheItem>();
+        List<HistoryCacheItem> historyCache = new List<HistoryCacheItem>();
+        int historyLoadGen = 0;
         bool seenGuide = false;
         Snapshot previewSnap = null;
         string previewPath = null;
@@ -786,6 +814,35 @@ namespace MoShou
         Snapshot pending = null;
         List<AbsorbEntry> pendingRestorable = null;
         bool busy = false;
+        int busyGen = 0;
+        DispatcherTimer busyWatchdog = null;
+
+        void BeginBusy(string opName)
+        {
+            busy = true;
+            int myGen = ++busyGen;
+            if (busyWatchdog != null) { busyWatchdog.Stop(); busyWatchdog = null; }
+            busyWatchdog = new DispatcherTimer();
+            busyWatchdog.Interval = TimeSpan.FromSeconds(12);
+            busyWatchdog.Tick += delegate
+            {
+                if (busyWatchdog != null) { busyWatchdog.Stop(); busyWatchdog = null; }
+                if (busy && busyGen == myGen)
+                {
+                    busy = false;
+                    try { if (veilLayer != null) veilLayer.Children.Clear(); } catch { }
+                    if (tStatus != null) tStatus.Text = (opName ?? "操作") + "响应超时，已自动恢复交互";
+                }
+            };
+            busyWatchdog.Start();
+        }
+
+        void EndBusy()
+        {
+            busy = false;
+            busyGen++;
+            if (busyWatchdog != null) { busyWatchdog.Stop(); busyWatchdog = null; }
+        }
 
         double bw, bh;
         ScaleTransform fitScale;
@@ -838,6 +895,20 @@ namespace MoShou
 
             KeyDown += delegate (object s, KeyEventArgs e)
             {
+                if (confirmOverlay != null && confirmOverlay.Visibility == Visibility.Visible)
+                {
+                    if (e.Key == Key.Enter || (!confirmIsPrompt && e.Key == Key.Y))
+                    {
+                        ResolveInkConfirm(true);
+                        e.Handled = true;
+                    }
+                    else if (e.Key == Key.Escape || (!confirmIsPrompt && e.Key == Key.N))
+                    {
+                        ResolveInkConfirm(false);
+                        e.Handled = true;
+                    }
+                    return;
+                }
                 ModifierKeys mk = Keyboard.Modifiers;
                 bool ctrl = (mk & ModifierKeys.Control) == ModifierKeys.Control;
                 if (ctrl && e.Key == Key.S) { OnPrimaryBtn(); e.Handled = true; }
@@ -1066,13 +1137,27 @@ namespace MoShou
         [DllImport("user32.dll")]
         static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam,
+            uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        static bool SafeSendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, out IntPtr result)
+        {
+            result = IntPtr.Zero;
+            if (hWnd == IntPtr.Zero) return false;
+            IntPtr ok = SendMessageTimeout(hWnd, msg, wParam, lParam, SMTO_ABORTIFHUNG, 2500, out result);
+            return ok != IntPtr.Zero;
+        }
+
         const int GWL_STYLE = -16;
         const int LVS_AUTOARRANGE = 0x0100;
         const int LVM_SETEXTENDEDLISTVIEWSTYLE = 0x1036;
         const int LVM_GETEXTENDEDLISTVIEWSTYLE = 0x1037;
         const int LVS_EX_SNAPTOGRID = 0x00080000;
 
-        // 无碰撞精准写入桌面坐标：检测「自动排列图标」，并临时解除「对齐网格」挤位再还原，彻底杜绝空洞与 420 次死循环
+        // 无碰撞精准写入桌面坐标：检测「自动排列图标」，并采用带超时的 SendMessageTimeout 临时解除「对齐网格」挤位再还原，防挂起防空洞
         static int ApplyDesktopExact(Snapshot target, out bool autoArrangeBlocked, out int remainingDrift)
         {
             autoArrangeBlocked = false;
@@ -1087,14 +1172,18 @@ namespace MoShou
                 return 0;
             }
 
-            long exStyle = (long)SendMessage(lv, LVM_GETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, IntPtr.Zero);
-            bool hadSnap = (exStyle & LVS_EX_SNAPTOGRID) != 0;
+            IntPtr exRet;
+            bool gotEx = SafeSendMessage(lv, (uint)LVM_GETEXTENDEDLISTVIEWSTYLE, IntPtr.Zero, IntPtr.Zero, out exRet);
+            bool hadSnap = gotEx && (((long)exRet & LVS_EX_SNAPTOGRID) != 0);
             int totalMoved = 0;
 
             try
             {
                 if (hadSnap)
-                    SendMessage(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_SNAPTOGRID, IntPtr.Zero);
+                {
+                    IntPtr dummy;
+                    SafeSendMessage(lv, (uint)LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_SNAPTOGRID, IntPtr.Zero, out dummy);
+                }
 
                 // 关闭对齐网格后一次性无碰撞落位（最多 2 轮确认即可 100% 精确到位，不会相互挤出空洞）
                 totalMoved = Engine.Apply(target, 2);
@@ -1102,7 +1191,10 @@ namespace MoShou
             finally
             {
                 if (hadSnap)
-                    SendMessage(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_SNAPTOGRID, (IntPtr)LVS_EX_SNAPTOGRID);
+                {
+                    IntPtr dummy;
+                    SafeSendMessage(lv, (uint)LVM_SETEXTENDEDLISTVIEWSTYLE, (IntPtr)LVS_EX_SNAPTOGRID, (IntPtr)LVS_EX_SNAPTOGRID, out dummy);
+                }
             }
 
             System.Threading.Thread.Sleep(110);
@@ -1416,6 +1508,24 @@ namespace MoShou
                         if (!System.IO.File.Exists(dst)) System.IO.File.Copy(fs[i], dst, false);
                     }
                 }
+
+                string srcPin = System.IO.Path.Combine(from, "pinned");
+                string dstPin = System.IO.Path.Combine(to, "pinned");
+                if (Directory.Exists(srcPin))
+                {
+                    if (!Directory.Exists(dstPin)) Directory.CreateDirectory(dstPin);
+                    string[] pfs = Directory.GetFiles(srcPin, "*.json");
+                    for (int i = 0; i < pfs.Length; i++)
+                    {
+                        string dst = System.IO.Path.Combine(dstPin, System.IO.Path.GetFileName(pfs[i]));
+                        if (!System.IO.File.Exists(dst)) System.IO.File.Copy(pfs[i], dst, false);
+                    }
+                }
+
+                string srcAbs = System.IO.Path.Combine(from, "absorb_journal.json");
+                string dstAbs = System.IO.Path.Combine(to, "absorb_journal.json");
+                if (System.IO.File.Exists(srcAbs) && !System.IO.File.Exists(dstAbs))
+                    System.IO.File.Copy(srcAbs, dstAbs, false);
             }
             catch { }
         }
@@ -1442,14 +1552,15 @@ namespace MoShou
             shell.RenderTransformOrigin = new Point(0.5, 0.5);
             winScale = new ScaleTransform(1, 1);
             shell.RenderTransform = winScale;
-            // 全卡片空白与四周边距均可直接拖动窗口（不再局限于 Header 内缩区，贴近顶边也能顺手拖走，且绝不拦截按钮/棋子/入口点击）
+            // 全卡片空白与四周边距均可直接拖动窗口（自动避开按钮/棋子/所有打开的抽屉与确认浮层，绝不误吞点击）
             shell.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e)
             {
                 if (e.Handled) return;
                 DependencyObject cur = e.OriginalSource as DependencyObject;
                 while (cur != null && cur != shell)
                 {
-                    if (cur is InkButton || cur == board || cur is TextBox || cur is CheckBox) return;
+                    if (cur is InkButton || cur == board || cur is TextBox || cur is CheckBox
+                        || cur == historyOverlay || cur == dirOverlay || cur == guideOverlay || cur == confirmOverlay) return;
                     FrameworkElement fe = cur as FrameworkElement;
                     if (fe != null && fe.Cursor == Cursors.Hand) return;
                     cur = VisualTreeHelper.GetParent(cur);
@@ -1501,6 +1612,8 @@ namespace MoShou
             stack.Children.Add(HistoryDrawer());
             stack.Children.Add(DirDrawer());
             stack.Children.Add(GuideDrawer());
+            stack.Children.Add(PresetHintCard());
+            stack.Children.Add(ConfirmOverlay());
             stack.Children.Add(Corners());
             // 拉伸手柄收在圆角内侧，不再刺出窗角
             stack.Children.Add(Grip());
@@ -3008,7 +3121,7 @@ namespace MoShou
         {
             if (busy || !draftDirty) return;
 
-            // 若包含「拖入文件夹收纳」，需显式弹窗确认再动真实文件
+            // 若包含「拖入文件夹收纳」，先用宣纸/夜墨材质确认浮层显式确认再动真实文件
             List<DraftOp> absorbOps = new List<DraftOp>();
             DraftOp[] arr = draftStack.ToArray();
             for (int i = arr.Length - 1; i >= 0; i--)
@@ -3016,106 +3129,165 @@ namespace MoShou
 
             if (absorbOps.Count > 0)
             {
-                MessageBoxResult cf = MessageBox.Show(
-                    "本次布阵包含将 " + absorbOps.Count + " 个桌面项移入对应文件夹（不会删除任何文件，可随时在目标文件夹内找回）。\n\n确认执行吗？",
-                    "确认收纳进文件夹", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                if (cf != MessageBoxResult.Yes) return;
-            }
-
-            busy = true;
-            try
-            {
-                // 应用前先把当前真实桌面自动备份进 layouts\，确保 100% 可回溯
-                Snapshot before = Engine.Capture("布阵前 " + DateTime.Now.ToString("HH:mm"));
-                Engine.Backup(root, before);
-
-                // 1. 执行收纳进文件夹（仅针对用户显式确认的收纳项，并写入 absorb_journal.json 支持日后回溯吐回）
-                int absorbedOk = 0;
-                if (absorbOps.Count > 0)
+                System.Text.StringBuilder detail = new System.Text.StringBuilder();
+                int showCnt = Math.Min(absorbOps.Count, 3);
+                for (int i = 0; i < showCnt; i++)
                 {
-                    Ink.ResetIndex();
-                    List<AbsorbEntry> journal = LoadAbsorbJournal(root);
-                    string nowTs = Engine.Today();
-                    for (int i = 0; i < absorbOps.Count; i++)
+                    if (i > 0) detail.Append("\n");
+                    detail.Append("「").Append(absorbOps[i].SrcName).Append("」  →  「").Append(absorbOps[i].FolderName).Append("」");
+                }
+                if (absorbOps.Count > 3)
+                    detail.Append("\n…… 等共 ").Append(absorbOps.Count).Append(" 项");
+
+                ShowInkConfirm(
+                    "确认收纳进文件夹",
+                    "本次布阵将把 " + absorbOps.Count + " 个桌面项安全移入对应文件夹，并同步应用其余图标布阵。",
+                    detail.ToString(),
+                    "不会删除任何文件，可随时在目标文件夹内找回，也可通过「回溯」一键吐回原位。",
+                    "确认收纳",
+                    "暂不执行",
+                    true,
+                    delegate (bool ok)
                     {
-                        try
-                        {
-                            string sPath, dPath;
-                            if (MoveDesktopItemIntoFolder(absorbOps[i].SrcName, absorbOps[i].FolderName, out sPath, out dPath))
-                            {
-                                absorbedOk++;
-                                AbsorbEntry je = new AbsorbEntry();
-                                je.Time = nowTs;
-                                je.SrcName = absorbOps[i].SrcName;
-                                je.SrcPath = sPath;
-                                je.DstPath = dPath;
-                                je.FolderName = absorbOps[i].FolderName;
-                                je.OldX = (int)Math.Round(boardGx0 + absorbOps[i].OldCA * boardGdx);
-                                je.OldY = (int)Math.Round(boardGy0 + absorbOps[i].OldRA * boardGdy);
-                                je.Restored = false;
-                                journal.Add(je);
-                            }
-                        }
-                        catch { }
-                    }
-                    if (absorbedOk > 0) SaveAbsorbJournal(root, journal);
-                    System.Threading.Thread.Sleep(240);
-                }
-
-                // 2. 应用剩余桌面图标坐标布阵
-                Snapshot nextSnap = new Snapshot();
-                nextSnap.SavedAt = Engine.Today();
-                nextSnap.Note = absorbedOk > 0
-                    ? ("布阵收纳(" + absorbedOk + ") " + DateTime.Now.ToString("HH:mm"))
-                    : ("棋盘布阵 " + DateTime.Now.ToString("HH:mm"));
-                nextSnap.ScreenW = before.ScreenW;
-                nextSnap.ScreenH = before.ScreenH;
-                nextSnap.Scale = before.Scale;
-                nextSnap.LogicalW = before.LogicalW;
-                nextSnap.LogicalH = before.LogicalH;
-                nextSnap.GridX0 = (int)Math.Round(boardGx0);
-                nextSnap.GridDx = (int)Math.Round(boardGdx);
-                nextSnap.GridY0 = (int)Math.Round(boardGy0);
-                nextSnap.GridDy = (int)Math.Round(boardGdy);
-                nextSnap.GridRows = boardRi1 - boardRi0 + 1;
-                for (int i = 0; i < shown.Count; i++)
-                {
-                    if (absorbedIndices.Contains(i)) continue;
-                    nextSnap.Items.Add(new DeskIcon { Index = shown[i].Index, Name = shown[i].Name, X = shown[i].X, Y = shown[i].Y });
-                }
-                nextSnap.Count = nextSnap.Items.Count;
-
-                bool blockedAuto = false;
-                int drift = 0;
-                int moved = ApplyDesktopExact(nextSnap, out blockedAuto, out drift);
-                if (blockedAuto)
-                {
-                    if (tStatus != null)
-                        tStatus.Text = "桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选「自动排列图标」后再试";
-                    return;
-                }
-
-                // 落位后回扫真实桌面坐标，确保棋盘显示与真实桌面 100% 严丝合缝
-                Snapshot actual = Engine.Capture(nextSnap.Note);
-                JsonStore.Save(System.IO.Path.Combine(root, "layout_snapshot.json"), actual);
-                Engine.Backup(root, actual);
-
-                ExitDraftUi();
-                RefreshMeta();
-                DrawBoard();
-                AnimSave();
-                if (tStatus != null)
-                {
-                    tStatus.Text = absorbedOk > 0
-                        ? ("已收纳 " + absorbedOk + " 项入文件夹并精准布阵（移动 " + moved + " 项）")
-                        : ("已精准应用棋盘布阵 · 移动 " + moved + " 项（原布局已留底）");
-                }
+                        if (ok) ExecuteApplyDraft(absorbOps);
+                    });
+                return;
             }
-            catch (Exception ex)
+
+            ExecuteApplyDraft(absorbOps);
+        }
+
+        void ExecuteApplyDraft(List<DraftOp> absorbOps)
+        {
+            if (busy || !draftDirty) return;
+            busy = true;
+            if (btnSave != null) btnSave.Label.Text = "布阵中…";
+            if (tStatus != null)
+                tStatus.Text = (absorbOps != null && absorbOps.Count > 0)
+                    ? "正在收纳文件并精准布阵…"
+                    : "正在精准应用棋盘布阵…";
+
+            // 在进入后台线程前，将所有 UI 状态拷贝为线程安全快照
+            string workRoot = root;
+            double gx0 = boardGx0, gdx = boardGdx, gy0 = boardGy0, gdy = boardGdy;
+            int gRows = boardRi1 - boardRi0 + 1;
+            List<DeskIcon> keepItems = new List<DeskIcon>();
+            for (int i = 0; i < shown.Count; i++)
             {
-                if (tStatus != null) tStatus.Text = "应用布阵失败 · " + ex.Message;
+                if (absorbedIndices.Contains(i)) continue;
+                keepItems.Add(new DeskIcon { Index = shown[i].Index, Name = shown[i].Name, X = shown[i].X, Y = shown[i].Y });
             }
-            finally { busy = false; }
+            List<DraftOp> opsCopy = new List<DraftOp>();
+            if (absorbOps != null)
+            {
+                for (int i = 0; i < absorbOps.Count; i++) opsCopy.Add(absorbOps[i]);
+            }
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    // 应用前先把当前真实桌面自动备份进 layouts\，确保 100% 可回溯
+                    Snapshot before = Engine.Capture("布阵前 " + DateTime.Now.ToString("HH:mm"));
+                    Engine.Backup(workRoot, before);
+
+                    // 1. 执行收纳进文件夹（仅针对用户显式确认的收纳项，并写入 absorb_journal.json 支持日后回溯吐回）
+                    int absorbedOk = 0;
+                    if (opsCopy.Count > 0)
+                    {
+                        Ink.ResetIndex();
+                        List<AbsorbEntry> journal = LoadAbsorbJournal(workRoot);
+                        string nowTs = Engine.Today();
+                        for (int i = 0; i < opsCopy.Count; i++)
+                        {
+                            try
+                            {
+                                string sPath, dPath;
+                                if (MoveDesktopItemIntoFolder(opsCopy[i].SrcName, opsCopy[i].FolderName, out sPath, out dPath))
+                                {
+                                    absorbedOk++;
+                                    AbsorbEntry je = new AbsorbEntry();
+                                    je.Time = nowTs;
+                                    je.SrcName = opsCopy[i].SrcName;
+                                    je.SrcPath = sPath;
+                                    je.DstPath = dPath;
+                                    je.FolderName = opsCopy[i].FolderName;
+                                    je.OldX = (int)Math.Round(gx0 + opsCopy[i].OldCA * gdx);
+                                    je.OldY = (int)Math.Round(gy0 + opsCopy[i].OldRA * gdy);
+                                    je.Restored = false;
+                                    journal.Add(je);
+                                }
+                            }
+                            catch { }
+                        }
+                        if (absorbedOk > 0) SaveAbsorbJournal(workRoot, journal);
+                        System.Threading.Thread.Sleep(220);
+                    }
+
+                    // 2. 应用剩余桌面图标坐标布阵
+                    Snapshot nextSnap = new Snapshot();
+                    nextSnap.SavedAt = Engine.Today();
+                    nextSnap.Note = absorbedOk > 0
+                        ? ("布阵收纳(" + absorbedOk + ") " + DateTime.Now.ToString("HH:mm"))
+                        : ("棋盘布阵 " + DateTime.Now.ToString("HH:mm"));
+                    nextSnap.ScreenW = before.ScreenW;
+                    nextSnap.ScreenH = before.ScreenH;
+                    nextSnap.Scale = before.Scale;
+                    nextSnap.LogicalW = before.LogicalW;
+                    nextSnap.LogicalH = before.LogicalH;
+                    nextSnap.GridX0 = (int)Math.Round(gx0);
+                    nextSnap.GridDx = (int)Math.Round(gdx);
+                    nextSnap.GridY0 = (int)Math.Round(gy0);
+                    nextSnap.GridDy = (int)Math.Round(gdy);
+                    nextSnap.GridRows = gRows;
+                    for (int i = 0; i < keepItems.Count; i++) nextSnap.Items.Add(keepItems[i]);
+                    nextSnap.Count = nextSnap.Items.Count;
+
+                    bool blockedAuto = false;
+                    int drift = 0;
+                    int moved = ApplyDesktopExact(nextSnap, out blockedAuto, out drift);
+                    if (blockedAuto)
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            UpdateDraftButtons();
+                            if (tStatus != null)
+                                tStatus.Text = "桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选「自动排列图标」后再试";
+                            busy = false;
+                        }));
+                        return;
+                    }
+
+                    // 落位后回扫真实桌面坐标，确保棋盘显示与真实桌面 100% 严丝合缝
+                    Snapshot actual = Engine.Capture(nextSnap.Note);
+                    JsonStore.Save(System.IO.Path.Combine(workRoot, "layout_snapshot.json"), actual);
+                    Engine.Backup(workRoot, actual);
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ExitDraftUi();
+                        ApplyLoadedSnapshotToUi(actual);
+                        DrawBoard();
+                        AnimSave();
+                        if (tStatus != null)
+                        {
+                            tStatus.Text = absorbedOk > 0
+                                ? ("已收纳 " + absorbedOk + " 项入文件夹并精准布阵（移动 " + moved + " 项）")
+                                : ("已精准应用棋盘布阵 · 移动 " + moved + " 项（原布局已留底）");
+                        }
+                        busy = false;
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        UpdateDraftButtons();
+                        if (tStatus != null) tStatus.Text = "应用布阵失败 · " + ex.Message;
+                        busy = false;
+                    }));
+                }
+            });
         }
 
         void OnPrimaryBtn()
@@ -3281,16 +3453,20 @@ namespace MoShou
 
             string[] pKeys = { "work_zone", "quad_zone", "left_zone", "fill_gaps" };
             string[] pNames = { "效率分治", "四隅六区", "左翼精排", "轻补位" };
+            string[] pTags = { "左右分治", "四角留白", "单翼齐列", "满列顺补" };
             string[] pTips =
             {
-                "内置语义分区：左侧系统/办公/通讯（微信QQ等），右侧归档与影音游戏，中央留白",
-                "内置语义分区：左上系统办公、左下通讯、右上资料归档、右下影音与游戏，最适配 2K/4K 屏",
-                "内置语义分区：按系统→通讯→办公→影音→游戏→归档六大分区齐整排于左翼",
-                "局部列内补位：仅顺滑上移填补因删文件或收纳进文件夹留下的列内小空洞，绝不跨列打乱原格局"
+                "左翼排系统、办公与通讯，右翼分置资料归档与影音游戏，中央留出通透视野。",
+                "左上办公、左下通讯、右上归档、右下影音游戏，四隅均衡分布，最适配宽屏。",
+                "按系统、通讯、办公、影音、游戏、归档六大语义分区，齐整排布于桌面左翼。",
+                "自动同步桌面，先列内收口再对满列缺口顺次递补；短列与刻意留白纹丝不动。"
             };
             for (int pi = 0; pi < pKeys.Length; pi++)
             {
                 string pk = pKeys[pi];
+                string pn = pNames[pi];
+                string pt = pTags[pi];
+                string pd = pTips[pi];
                 Border pChip = new Border();
                 pChip.CornerRadius = new CornerRadius(5);
                 pChip.Padding = new Thickness(6, 2, 6, 2);
@@ -3299,11 +3475,9 @@ namespace MoShou
                 pChip.BorderBrush = Ink.Br(Ink.Hair());
                 pChip.BorderThickness = new Thickness(0.8);
                 pChip.Cursor = Cursors.Hand;
-                pChip.ToolTip = pTips[pi] + "（仅在棋盘预演，点「应用布阵」才生效）";
-                ToolTipService.SetInitialShowDelay(pChip, 150);
 
                 TextBlock pTx = new TextBlock();
-                pTx.Text = pNames[pi];
+                pTx.Text = pn;
                 pTx.FontSize = 8.5;
                 pTx.Foreground = Ink.Br(Ink.Fg2());
                 pChip.Child = pTx;
@@ -3312,14 +3486,17 @@ namespace MoShou
                 {
                     pChip.BorderBrush = Ink.Br(Ink.Verm());
                     pTx.Foreground = Ink.Br(Ink.Verm());
+                    ShowPresetHint(pk, pn, pt, pd);
                 };
                 pChip.MouseLeave += delegate
                 {
                     pChip.BorderBrush = Ink.Br(Ink.Hair());
                     pTx.Foreground = Ink.Br(Ink.Fg2());
+                    HidePresetHint();
                 };
                 pChip.MouseLeftButtonUp += delegate
                 {
+                    HidePresetHint();
                     if (pk == "fill_gaps") FillColumnGaps();
                     else ApplyLayoutPreset(pk);
                 };
@@ -3589,13 +3766,250 @@ namespace MoShou
                 tStatus.Text = ResolutionTag() + " · " + sName + "（" + string.Join(" / ", zSummary.ToArray()) + "）· 点「应用布阵」生效，Ctrl+Z 撤回";
         }
 
-        // 局部列内轻补位：仅顺滑填补因删文件或拖入文件夹留下的列内 1~2 格空洞，绝不跨列拉扯、不破坏四隅/左右翼原格局
+        // 局部列内轻补位：非草稿态先后台同步真实桌面再检测补位；草稿态直接基于当前草稿收口（不覆盖草稿）
         void FillColumnGaps()
         {
-            if (busy || dots.Count == 0 || shown.Count == 0) return;
+            if (busy) return;
             if (historyOverlay != null && historyOverlay.Visibility == Visibility.Visible) CloseHistory(true);
 
-            // 按列分组所有未收纳棋子
+            if (draftDirty)
+            {
+                if (dots.Count == 0 || shown.Count == 0) return;
+                RunColumnGapFill(false, shown.Count, shown.Count);
+                return;
+            }
+
+            // 非草稿态：先异步扫描真实桌面现状，解决删文件/移动图标后旧快照无空洞的问题
+            busy = true;
+            int prevCount = shown.Count;
+            if (tStatus != null) tStatus.Text = "正在同步实时桌面并检测空位…";
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Snapshot liveSnap = Engine.Capture("实时同步 " + DateTime.Now.ToString("HH:mm"));
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        busy = false;
+                        if (liveSnap == null || liveSnap.Items == null || liveSnap.Items.Count == 0)
+                        {
+                            if (tStatus != null) tStatus.Text = "未检测到桌面图标，无法补位";
+                            return;
+                        }
+                        // 仅刷新棋盘视图到最新桌面，不覆盖磁盘上的 layout_snapshot.json，确保 Esc 随时可撤
+                        Ink.ResetIndex();
+                        shown.Clear();
+                        for (int i = 0; i < liveSnap.Items.Count; i++) shown.Add(liveSnap.Items[i]);
+                        if (tRes != null) tRes.Text = liveSnap.ScreenW + " × " + liveSnap.ScreenH;
+                        if (tScale != null && liveSnap.Scale > 0) tScale.Text = ((int)Math.Round(liveSnap.Scale * 100)) + "%";
+                        if (tCount != null) tCount.Text = shown.Count + " 项";
+                        DrawBoard();
+
+                        RunColumnGapFill(true, prevCount, liveSnap.Count);
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        busy = false;
+                        if (tStatus != null) tStatus.Text = "同步桌面失败 · " + ex.Message;
+                    }));
+                }
+            });
+        }
+
+        // ---------- 水墨阵型解读浮卡（宣纸/夜墨材质，替代原生白底超长 ToolTip） ----------
+        UIElement PresetHintCard()
+        {
+            presetHintCard = new Border();
+            presetHintCard.Width = 286;
+            presetHintCard.HorizontalAlignment = HorizontalAlignment.Center;
+            presetHintCard.VerticalAlignment = VerticalAlignment.Bottom;
+            presetHintCard.Margin = new Thickness(0, 0, 0, 198);
+            presetHintCard.CornerRadius = new CornerRadius(11);
+            presetHintCard.Background = Ink.Br(Ink.Bg());
+            presetHintCard.BorderBrush = Ink.Br(Ink.A(Ink.Dark ? (byte)0x3A : (byte)0x28, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            presetHintCard.BorderThickness = new Thickness(1);
+            presetHintCard.Padding = new Thickness(12, 9, 12, 9);
+            presetHintCard.IsHitTestVisible = false;
+            presetHintCard.Visibility = Visibility.Collapsed;
+            presetHintCard.Opacity = 0;
+            Panel.SetZIndex(presetHintCard, 62);
+
+            Grid g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            g.ColumnDefinitions.Add(new ColumnDefinition());
+
+            // 左侧：微型宣纸/夜墨阵型示意缩略图
+            Border glyphBox = new Border();
+            glyphBox.Width = 44;
+            glyphBox.Height = 32;
+            glyphBox.VerticalAlignment = VerticalAlignment.Center;
+            glyphBox.CornerRadius = new CornerRadius(6);
+            glyphBox.Background = Ink.Br(Ink.Card());
+            glyphBox.BorderBrush = Ink.Br(Ink.Hair());
+            glyphBox.BorderThickness = new Thickness(0.8);
+
+            presetHintGlyph = new Canvas();
+            presetHintGlyph.Width = 40;
+            presetHintGlyph.Height = 28;
+            glyphBox.Child = presetHintGlyph;
+            Grid.SetColumn(glyphBox, 0);
+            g.Children.Add(glyphBox);
+
+            // 右侧：标题行 + 精炼两行解读 + 底部微注
+            StackPanel right = new StackPanel();
+            right.VerticalAlignment = VerticalAlignment.Center;
+
+            Grid head = new Grid();
+            StackPanel titleWrap = new StackPanel();
+            titleWrap.Orientation = Orientation.Horizontal;
+            titleWrap.VerticalAlignment = VerticalAlignment.Center;
+
+            Ellipse pip = new Ellipse();
+            pip.Width = 5;
+            pip.Height = 5;
+            pip.Fill = Ink.Br(Ink.Verm());
+            pip.Margin = new Thickness(0, 0, 6, 0);
+            pip.VerticalAlignment = VerticalAlignment.Center;
+            titleWrap.Children.Add(pip);
+
+            presetHintTitle = new TextBlock();
+            presetHintTitle.FontFamily = Ink.Serif;
+            presetHintTitle.FontSize = 11.5;
+            presetHintTitle.FontWeight = FontWeights.SemiBold;
+            presetHintTitle.Foreground = Ink.Br(Ink.Fg());
+            presetHintTitle.VerticalAlignment = VerticalAlignment.Center;
+            titleWrap.Children.Add(presetHintTitle);
+            head.Children.Add(titleWrap);
+
+            presetHintTag = new TextBlock();
+            presetHintTag.FontFamily = Ink.Serif;
+            presetHintTag.FontSize = 8.8;
+            presetHintTag.HorizontalAlignment = HorizontalAlignment.Right;
+            presetHintTag.VerticalAlignment = VerticalAlignment.Center;
+            presetHintTag.Foreground = Ink.Br(Ink.Fg3());
+            head.Children.Add(presetHintTag);
+            right.Children.Add(head);
+
+            presetHintBody = new TextBlock();
+            presetHintBody.Margin = new Thickness(0, 4, 0, 0);
+            presetHintBody.FontFamily = Ink.Serif;
+            presetHintBody.FontSize = 9.6;
+            presetHintBody.LineHeight = 14.5;
+            presetHintBody.Foreground = Ink.Br(Ink.Fg2());
+            presetHintBody.TextWrapping = TextWrapping.Wrap;
+            right.Children.Add(presetHintBody);
+
+            TextBlock foot = new TextBlock();
+            foot.Margin = new Thickness(0, 4, 0, 0);
+            foot.Text = "仅在棋盘预演 · 点「应用布阵」生效";
+            foot.FontFamily = Ink.Serif;
+            foot.FontSize = 8.4;
+            foot.Foreground = Ink.Br(Ink.Fg3());
+            right.Children.Add(foot);
+
+            Grid.SetColumn(right, 2);
+            g.Children.Add(right);
+
+            presetHintCard.Child = g;
+            return presetHintCard;
+        }
+
+        void DrawPresetGlyph(string key)
+        {
+            if (presetHintGlyph == null) return;
+            presetHintGlyph.Children.Clear();
+
+            Action<double, double, Color, double> dot = delegate (double x, double y, Color c, double sz)
+            {
+                Ellipse e = new Ellipse();
+                e.Width = sz; e.Height = sz;
+                e.Fill = Ink.Br(c);
+                Canvas.SetLeft(e, x - sz * 0.5);
+                Canvas.SetTop(e, y - sz * 0.5);
+                presetHintGlyph.Children.Add(e);
+            };
+
+            Color cApp = Ink.ByType("app");
+            Color cDir = Ink.ByType("dir");
+            Color cDoc = Ink.ByType("doc");
+            Color cVerm = Ink.Verm();
+
+            if (key == "work_zone")
+            {
+                for (int r = 0; r < 3; r++) { dot(7, 6 + r * 7, cApp, 3.4); dot(13, 6 + r * 7, cDoc, 3.4); }
+                dot(33, 6, cDir, 3.4); dot(33, 12, cDir, 3.4);
+                dot(33, 21, cVerm, 3.4);
+            }
+            else if (key == "quad_zone")
+            {
+                dot(7, 6, cApp, 3.4); dot(13, 6, cApp, 3.4);
+                dot(7, 21, cDoc, 3.4); dot(13, 21, cDoc, 3.4);
+                dot(27, 6, cDir, 3.4); dot(33, 6, cDir, 3.4);
+                dot(27, 21, cVerm, 3.4); dot(33, 21, cVerm, 3.4);
+            }
+            else if (key == "left_zone")
+            {
+                for (int c = 0; c < 3; c++)
+                    for (int r = 0; r < 3; r++)
+                        dot(8 + c * 6, 6 + r * 7, c == 0 ? cApp : (c == 1 ? cDoc : cDir), 3.4);
+            }
+            else
+            {
+                // 轻补位：朱砂空环 + 顺次递补小点
+                Ellipse ring = new Ellipse();
+                ring.Width = 5.4; ring.Height = 5.4;
+                ring.Stroke = Ink.Br(cVerm);
+                ring.StrokeThickness = 1.0;
+                Canvas.SetLeft(ring, 11 - 2.7);
+                Canvas.SetTop(ring, 7 - 2.7);
+                presetHintGlyph.Children.Add(ring);
+
+                dot(11, 14, cApp, 3.2);
+                dot(11, 21, cApp, 3.2);
+                dot(18, 7, cDir, 3.2);
+                dot(18, 14, cDir, 3.2);
+                dot(31, 7, cDoc, 3.2);
+                dot(31, 14, cDoc, 3.2);
+            }
+        }
+
+        void ShowPresetHint(string key, string title, string tag, string body)
+        {
+            if (presetHintCard == null) return;
+            if (presetHintTitle != null) presetHintTitle.Text = title;
+            if (presetHintTag != null) presetHintTag.Text = tag;
+            if (presetHintBody != null) presetHintBody.Text = body;
+            DrawPresetGlyph(key);
+
+            presetHintCard.Visibility = Visibility.Visible;
+            DoubleAnimation a = new DoubleAnimation(presetHintCard.Opacity, 1, TimeSpan.FromMilliseconds(150));
+            a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            presetHintCard.BeginAnimation(UIElement.OpacityProperty, a);
+        }
+
+        void HidePresetHint()
+        {
+            if (presetHintCard == null || presetHintCard.Visibility != Visibility.Visible) return;
+            DoubleAnimation a = new DoubleAnimation(presetHintCard.Opacity, 0, TimeSpan.FromMilliseconds(120));
+            a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+            a.Completed += delegate
+            {
+                if (presetHintCard != null && presetHintCard.Opacity <= 0.02)
+                    presetHintCard.Visibility = Visibility.Collapsed;
+            };
+            presetHintCard.BeginAnimation(UIElement.OpacityProperty, a);
+        }
+
+        void RunColumnGapFill(bool syncedLive, int prevCount, int liveCount)
+        {
+            if (dots.Count == 0 || shown.Count == 0) return;
+
+            // 按列分组当前所有未收纳棋子
             Dictionary<int, List<int>> byCol = new Dictionary<int, List<int>>();
             for (int i = 0; i < dots.Count; i++)
             {
@@ -3605,73 +4019,287 @@ namespace MoShou
                 byCol[c].Add(i);
             }
 
-            List<int> oldC = new List<int>(dotGridC);
-            List<int> oldR = new List<int>(dotGridR);
-            List<int> movedDots = new List<int>();
-            List<int> movedToR = new List<int>();
-            List<Point> filledGaps = new List<Point>();
+            List<int> sortedCols = new List<int>(byCol.Keys);
+            sortedCols.Sort();
+            for (int i = 0; i < sortedCols.Count; i++)
+                byCol[sortedCols[i]].Sort(delegate (int a, int b) { return dotGridR[a].CompareTo(dotGridR[b]); });
 
-            foreach (KeyValuePair<int, List<int>> kv in byCol)
+            // 按空白列（列距 > 1）切分为互相独立的连续区块（绝不跨区拉扯左右翼）
+            List<List<int>> clusters = new List<List<int>>();
+            for (int i = 0; i < sortedCols.Count; i++)
             {
-                int col = kv.Key;
-                List<int> colList = kv.Value;
-                if (colList.Count == 0) continue;
-                colList.Sort(delegate (int a, int b) { return dotGridR[a].CompareTo(dotGridR[b]); });
-
-                // 若列首仅空 1 格（首行被删/被收纳）且该列有 >=2 项，从第 0 行起补；否则保留顶部大片有意留白（如四隅底部区）
-                int curTargetR = (dotGridR[colList[0]] == boardRi0 + 1 && colList.Count >= 2)
-                    ? boardRi0
-                    : dotGridR[colList[0]];
-
-                for (int k = 0; k < colList.Count; k++)
+                int col = sortedCols[i];
+                if (clusters.Count == 0 || col - clusters[clusters.Count - 1][clusters[clusters.Count - 1].Count - 1] > 1)
                 {
-                    int idx = colList[k];
-                    int r = dotGridR[idx];
-                    if (k > 0)
-                    {
-                        int prevOrigR = dotGridR[colList[k - 1]];
-                        int gap = r - prevOrigR - 1;
-                        // 超过 2 格的大空档视为用户有意分区留白，原位保留不强行拉拢
-                        if (gap >= 3) curTargetR = r;
-                    }
-                    if (r > curTargetR)
-                    {
-                        filledGaps.Add(new Point(CellToX(col), CellToY(curTargetR)));
-                        movedDots.Add(idx);
-                        movedToR.Add(curTargetR);
-                    }
-                    curTargetR++;
+                    List<int> nc = new List<int>();
+                    nc.Add(col);
+                    clusters.Add(nc);
                 }
+                else
+                {
+                    clusters[clusters.Count - 1].Add(col);
+                }
+            }
+
+            int[] simC = new int[dots.Count];
+            int[] simR = new int[dots.Count];
+            for (int i = 0; i < dots.Count; i++) { simC[i] = dotGridC[i]; simR[i] = dotGridR[i]; }
+
+            List<Point> gapBeacons = new List<Point>();
+
+            // 两步统一逻辑：「第一步列内收口 + 第二步满列顺补、短列止步」
+            for (int clIdx = 0; clIdx < clusters.Count; clIdx++)
+            {
+                List<int> clusterCols = clusters[clIdx];
+                int m = clusterCols.Count;
+                List<int>[] colItems = new List<int>[m];
+                bool[] hasVerticalSplit = new bool[m];
+                bool[] startsAtTop = new bool[m];
+
+                // Step 1: 每列内部小空洞（1~2 格）顺滑上移收口；>=3 格视为刻意留白，原位不动
+                for (int ci = 0; ci < m; ci++)
+                {
+                    int col = clusterCols[ci];
+                    List<int> cl = new List<int>(byCol[col]);
+                    colItems[ci] = cl;
+                    if (cl.Count == 0) continue;
+
+                    int headGap = simR[cl[0]] - boardRi0;
+                    int curTargetR = (headGap >= 1 && headGap <= 2 && cl.Count >= 2)
+                        ? boardRi0
+                        : simR[cl[0]];
+                    startsAtTop[ci] = (curTargetR == boardRi0);
+
+                    if (headGap >= 1 && headGap <= 2 && cl.Count >= 2)
+                    {
+                        for (int gr = boardRi0; gr < simR[cl[0]]; gr++)
+                            if (gapBeacons.Count < 8) gapBeacons.Add(new Point(CellToX(col), CellToY(gr)));
+                    }
+
+                    for (int k = 0; k < cl.Count; k++)
+                    {
+                        int idx = cl[k];
+                        int r = simR[idx];
+                        if (k > 0)
+                        {
+                            int prevOrigR = dotGridR[cl[k - 1]];
+                            int gap = r - prevOrigR - 1;
+                            if (gap >= 1 && gap <= 2)
+                            {
+                                for (int gr = prevOrigR + 1; gr < r; gr++)
+                                    if (gapBeacons.Count < 8) gapBeacons.Add(new Point(CellToX(col), CellToY(gr)));
+                            }
+                            else if (gap >= 3)
+                            {
+                                hasVerticalSplit[ci] = true;
+                                curTargetR = r;
+                            }
+                        }
+                        simR[idx] = curTargetR;
+                        curTargetR++;
+                    }
+                }
+
+                // Step 2: 满列顺补、短列止步
+                // 只有非末列顶部对齐且底部仅缺 1~2 格（明确是满列被删/被拖走留下的缺口）时，从后续紧邻列顺次递补；
+                // 底部空余 >= 3 格（如右侧刻意摆的 3 项短列）立刻止步，绝不跨列合并。
+                bool changed = true;
+                int guard = 0;
+                while (changed && guard < m * 12)
+                {
+                    changed = false;
+                    guard++;
+                    for (int ci = 0; ci < m - 1; ci++)
+                    {
+                        List<int> curList = colItems[ci];
+                        if (curList.Count == 0 || hasVerticalSplit[ci] || !startsAtTop[ci]) continue;
+
+                        int lastR = simR[curList[curList.Count - 1]];
+                        int tailGap = boardRi1 - lastR;
+                        if (tailGap < 1 || tailGap > 2) continue;
+
+                        // 查找紧随其后的第一个可递补非空列
+                        int nextCi = ci + 1;
+                        while (nextCi < m && colItems[nextCi].Count == 0) nextCi++;
+                        if (nextCi >= m || hasVerticalSplit[nextCi]) continue;
+
+                        List<int> nextList = colItems[nextCi];
+                        int pullIdx = nextList[0];
+                        nextList.RemoveAt(0);
+
+                        int fillR = lastR + 1;
+                        if (gapBeacons.Count < 8)
+                            gapBeacons.Add(new Point(CellToX(clusterCols[ci]), CellToY(fillR)));
+
+                        simC[pullIdx] = clusterCols[ci];
+                        simR[pullIdx] = fillR;
+                        curList.Add(pullIdx);
+
+                        // 被抽走队首的后列顺次向上收拢 1 格
+                        for (int k = 0; k < nextList.Count; k++)
+                        {
+                            simR[nextList[k]] = boardRi0 + k;
+                        }
+                        startsAtTop[nextCi] = (nextList.Count > 0);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            // 汇总所有实际发生位移的棋子，按目标位置列优先顺序播放多米诺接力动画
+            List<int> movedDots = new List<int>();
+            for (int i = 0; i < dots.Count; i++)
+            {
+                if (absorbedIndices.Contains(i)) continue;
+                if (simC[i] != dotGridC[i] || simR[i] != dotGridR[i])
+                    movedDots.Add(i);
             }
 
             if (movedDots.Count == 0)
             {
-                if (tStatus != null) tStatus.Text = "当前各列均无小空洞，无需补位";
+                if (tStatus != null)
+                {
+                    if (syncedLive && prevCount != liveCount)
+                        tStatus.Text = "已同步实时桌面（" + liveCount + " 项）· 各分区已紧致无空位";
+                    else
+                        tStatus.Text = "当前各分区均已紧致，无需补位";
+                }
                 return;
             }
 
+            movedDots.Sort(delegate (int a, int b)
+            {
+                if (simC[a] != simC[b]) return simC[a].CompareTo(simC[b]);
+                return simR[a].CompareTo(simR[b]);
+            });
+
+            List<int> oldC = new List<int>(dotGridC);
+            List<int> oldR = new List<int>(dotGridR);
             EnsureDraftInitialized();
-            // 逐行波浪延迟 38ms 顺滑上移补洞，并绽放淡墨补位水痕
+
+            // 1. 先在真正发现的空洞坐标亮起朱砂虚位引环
+            for (int g = 0; g < Math.Min(gapBeacons.Count, 8); g++)
+                SpawnGapBeacon(gapBeacons[g].X, gapBeacons[g].Y, g * 45);
+
+            // 2. 流式接力递补动画：按多米诺顺序微错峰平滑滑入，跨列递补配淡朱砂牵引笔痕
+            int crossColCount = 0;
             for (int i = 0; i < movedDots.Count; i++)
             {
                 int idx = movedDots[i];
-                int nr = movedToR[i];
-                int col = dotGridC[idx];
-                dotGridR[idx] = nr;
-                shown[idx].X = (int)Math.Round(boardGx0 + col * boardGdx);
-                shown[idx].Y = (int)Math.Round(boardGy0 + nr * boardGdy);
-                int delay = (i % 10) * 38;
-                AnimateDotSnapDelayed(dots[idx], CellToX(col), CellToY(nr), delay);
-                if (i < 12) SpawnWetRing(dots[idx], delay + 140, 0.30);
+                int fc = dotGridC[idx], fr = dotGridR[idx];
+                int tc = simC[idx], tr = simR[idx];
+                bool isCross = (fc != tc);
+                if (isCross) crossColCount++;
+
+                double fromCx = CellToX(fc), fromCy = CellToY(fr);
+                double toCx = CellToX(tc), toCy = CellToY(tr);
+
+                dotGridC[idx] = tc;
+                dotGridR[idx] = tr;
+                shown[idx].X = (int)Math.Round(boardGx0 + tc * boardGdx);
+                shown[idx].Y = (int)Math.Round(boardGy0 + tr * boardGdy);
+
+                int delay = 65 + Math.Min(i, 24) * 20;
+                AnimateDotSnapSmooth(dots[idx], toCx, toCy, delay, isCross ? 340 : 280);
+                if (isCross || i < 12)
+                {
+                    SpawnGapTrail(fromCx, fromCy, toCx, toCy, isCross ? Ink.Verm() : Ink.Fg(), delay, 7600 + i * 7);
+                    SpawnWetRing(dots[idx], delay + 220, isCross ? 0.34 : 0.24);
+                }
             }
-            for (int g = 0; g < Math.Min(filledGaps.Count, 8); g++)
-                SpawnUndoGhostRing(filledGaps[g].X, filledGaps[g].Y);
 
             DraftOp batch = new DraftOp { IsBatch = true, BatchOldC = oldC, BatchOldR = oldR };
             draftStack.Push(batch);
             UpdateDraftButtons();
             if (tStatus != null)
-                tStatus.Text = "列内轻补位 · 已平滑上移 " + movedDots.Count + " 项填补空洞（未改原格局）· 点「应用布阵」生效，Ctrl+Z 撤回";
+            {
+                string head = syncedLive ? "已同步实时桌面 · " : "";
+                string crossHint = crossColCount > 0 ? ("（含跨列顺补 " + crossColCount + " 项，短列留白未动）") : "（未改原格局）";
+                tStatus.Text = head + "轻补位已紧致 " + movedDots.Count + " 项" + crossHint + " · 点「应用布阵」生效，Ctrl+Z 撤回";
+            }
+        }
+
+        // 无闪烁延迟落位动画：在 0..delayMs 保持原位，随后丝滑缓动到目标坐标
+        void AnimateDotSnapSmooth(Ellipse e, double targetCx, double targetCy, int delayMs, int durMs)
+        {
+            double curL = Canvas.GetLeft(e);
+            double curT = Canvas.GetTop(e);
+            if (double.IsNaN(curL)) curL = targetCx - e.Width * 0.5;
+            if (double.IsNaN(curT)) curT = targetCy - e.Height * 0.5;
+            double toL = targetCx - e.Width * 0.5;
+            double toT = targetCy - e.Height * 0.5;
+
+            e.BeginAnimation(Canvas.LeftProperty, null);
+            e.BeginAnimation(Canvas.TopProperty, null);
+            Canvas.SetLeft(e, toL);
+            Canvas.SetTop(e, toT);
+
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+            DoubleAnimationUsingKeyFrames ax = new DoubleAnimationUsingKeyFrames();
+            ax.KeyFrames.Add(new DiscreteDoubleKeyFrame(curL, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            if (delayMs > 0) ax.KeyFrames.Add(new LinearDoubleKeyFrame(curL, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delayMs))));
+            ax.KeyFrames.Add(new EasingDoubleKeyFrame(toL, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delayMs + durMs)), ease));
+            ax.FillBehavior = FillBehavior.Stop;
+            e.BeginAnimation(Canvas.LeftProperty, ax);
+
+            DoubleAnimationUsingKeyFrames ay = new DoubleAnimationUsingKeyFrames();
+            ay.KeyFrames.Add(new DiscreteDoubleKeyFrame(curT, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            if (delayMs > 0) ay.KeyFrames.Add(new LinearDoubleKeyFrame(curT, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delayMs))));
+            ay.KeyFrames.Add(new EasingDoubleKeyFrame(toT, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(delayMs + durMs)), ease));
+            ay.FillBehavior = FillBehavior.Stop;
+            e.BeginAnimation(Canvas.TopProperty, ay);
+        }
+
+        // 空洞发现朱砂虚位引环：先微胀点亮再轻盈收束，标识将被填补的空格
+        void SpawnGapBeacon(double cx, double cy, int delayMs)
+        {
+            Ellipse r = new Ellipse();
+            r.Width = 20; r.Height = 20;
+            r.Fill = Ink.InkRing(Ink.Verm());
+            r.IsHitTestVisible = false;
+            r.Opacity = 0;
+            Canvas.SetLeft(r, cx - 10);
+            Canvas.SetTop(r, cy - 10);
+            ScaleTransform st = new ScaleTransform(0.55, 0.55);
+            r.RenderTransformOrigin = new Point(0.5, 0.5);
+            r.RenderTransform = st;
+            wetLayer.Children.Add(r);
+
+            DoubleAnimationUsingKeyFrames sc = new DoubleAnimationUsingKeyFrames();
+            sc.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.55, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            sc.KeyFrames.Add(new EasingDoubleKeyFrame(1.22, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(160)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+            sc.KeyFrames.Add(new EasingDoubleKeyFrame(0.32, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(420)), new CubicEase { EasingMode = EasingMode.EaseIn }));
+            if (delayMs > 0) sc.BeginTime = TimeSpan.FromMilliseconds(delayMs);
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, sc);
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, sc);
+
+            DoubleAnimationUsingKeyFrames op = new DoubleAnimationUsingKeyFrames();
+            op.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            op.KeyFrames.Add(new LinearDoubleKeyFrame(0.72, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(90))));
+            op.KeyFrames.Add(new EasingDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(420)), new CubicEase { EasingMode = EasingMode.EaseIn }));
+            if (delayMs > 0) op.BeginTime = TimeSpan.FromMilliseconds(delayMs);
+            op.Completed += delegate { if (wetLayer.Children.Contains(r)) wetLayer.Children.Remove(r); };
+            r.BeginAnimation(UIElement.OpacityProperty, op);
+        }
+
+        // 轻补位手绘牵引笔痕：在棋子递补路径闪过一道极淡铁线描细痕后化开（支持同列与跨列）
+        void SpawnGapTrail(double fromCx, double fromCy, double toCx, double toCy, Color col, int delayMs, int seed)
+        {
+            Canvas host = new Canvas();
+            host.IsHitTestVisible = false;
+            host.Opacity = 0;
+            Rough.Pen(host, fromCx, fromCy, toCx, toCy, col, 1.05, 0.24, 0.55, 0.40, seed, null);
+            wetLayer.Children.Add(host);
+
+            DoubleAnimationUsingKeyFrames op = new DoubleAnimationUsingKeyFrames();
+            op.KeyFrames.Add(new DiscreteDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            op.KeyFrames.Add(new LinearDoubleKeyFrame(0.85, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(85))));
+            op.KeyFrames.Add(new EasingDoubleKeyFrame(0.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(360)), new CubicEase { EasingMode = EasingMode.EaseIn }));
+            if (delayMs > 0) op.BeginTime = TimeSpan.FromMilliseconds(delayMs);
+            op.Completed += delegate { if (wetLayer.Children.Contains(host)) wetLayer.Children.Remove(host); };
+            host.BeginAnimation(UIElement.OpacityProperty, op);
         }
 
         // ---------- 按钮 ----------
@@ -3791,12 +4419,12 @@ namespace MoShou
             return it;
         }
 
-        // ---------- 历史回溯与存址抽屉（悬于底部，保持上方棋盘实时可见预览） ----------
+        // ---------- 历史回溯与常驻棋谱抽屉（悬于底部，保持上方棋盘实时可见预览） ----------
         UIElement HistoryDrawer()
         {
             historyOverlay = new Border();
             historyOverlay.VerticalAlignment = VerticalAlignment.Bottom;
-            historyOverlay.Height = 186;
+            historyOverlay.Height = 212;
             historyOverlay.Margin = new Thickness(12, 0, 12, 10);
             historyOverlay.CornerRadius = new CornerRadius(14);
             historyOverlay.Background = Ink.Br(Ink.Card());
@@ -3813,31 +4441,53 @@ namespace MoShou
             g.RowDefinitions.Add(RowDef(20));
             g.RowDefinitions.Add(RowDef(30));
 
-            // 顶行：标题 + 关闭
+            // 顶行：标题 + 永存当前 + 收起
             Grid top = new Grid();
             TextBlock title = new TextBlock();
-            title.Text = "历史回溯 · 点击任意节点预览棋局";
+            title.Text = "棋谱与回溯 · 点选预览";
             title.FontFamily = Ink.Serif;
             title.FontSize = 11.5;
             title.VerticalAlignment = VerticalAlignment.Center;
             title.Foreground = Ink.Br(Ink.Fg());
             top.Children.Add(title);
 
+            StackPanel topRight = new StackPanel();
+            topRight.Orientation = Orientation.Horizontal;
+            topRight.HorizontalAlignment = HorizontalAlignment.Right;
+            topRight.VerticalAlignment = VerticalAlignment.Center;
+
+            TextBlock pinCurTx = new TextBlock();
+            pinCurTx.Text = "＋ 永存当前";
+            pinCurTx.FontFamily = Ink.Serif;
+            pinCurTx.FontSize = 9.5;
+            pinCurTx.Margin = new Thickness(0, 0, 12, 0);
+            pinCurTx.VerticalAlignment = VerticalAlignment.Center;
+            pinCurTx.Foreground = Ink.Br(Ink.Verm());
+            pinCurTx.Cursor = Cursors.Hand;
+            pinCurTx.ToolTip = "将当前桌面记忆永久保存为常驻棋谱（不会被自动清理）";
+            pinCurTx.MouseEnter += delegate { pinCurTx.Opacity = 0.78; };
+            pinCurTx.MouseLeave += delegate { pinCurTx.Opacity = 1.0; };
+            pinCurTx.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            pinCurTx.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; PinCurrentLayout(); };
+            topRight.Children.Add(pinCurTx);
+
             TextBlock closeTx = new TextBlock();
             closeTx.Text = "收起 (Esc)";
             closeTx.FontSize = 9.5;
-            closeTx.HorizontalAlignment = HorizontalAlignment.Right;
             closeTx.VerticalAlignment = VerticalAlignment.Center;
             closeTx.Foreground = Ink.Br(Ink.Fg3());
             closeTx.Cursor = Cursors.Hand;
             closeTx.MouseEnter += delegate { closeTx.Foreground = Ink.Br(Ink.Verm()); };
             closeTx.MouseLeave += delegate { closeTx.Foreground = Ink.Br(Ink.Fg3()); };
-            closeTx.MouseLeftButtonUp += delegate { CloseHistory(true); };
-            top.Children.Add(closeTx);
+            closeTx.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            closeTx.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; CloseHistory(true); };
+            topRight.Children.Add(closeTx);
+
+            top.Children.Add(topRight);
             Grid.SetRow(top, 0);
             g.Children.Add(top);
 
-            // 中部：可滚轮滚动历史快照列表（隐藏生硬的系统滚动条箭头）
+            // 中部：可滚轮滚动列表（常驻棋谱置顶 + 近期回溯）
             ScrollViewer sv = new ScrollViewer();
             sv.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
             sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
@@ -3868,27 +4518,28 @@ namespace MoShou
             chgBtn.VerticalAlignment = VerticalAlignment.Center;
             chgBtn.Cursor = Cursors.Hand;
             chgBtn.Foreground = Ink.Br(Ink.Verm());
-            chgBtn.MouseLeftButtonUp += delegate { ChangeStorageDir(); };
+            chgBtn.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            chgBtn.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; ChangeStorageDir(); };
             Grid.SetColumn(chgBtn, 1);
             pathRow.Children.Add(chgBtn);
 
             Grid.SetRow(pathRow, 2);
             g.Children.Add(pathRow);
 
-            // 底行：设为此刻记忆 + 返回现状
+            // 底行：立即应用到桌面 + 仅设为记忆
             Grid act = new Grid();
             act.Margin = new Thickness(0, 4, 0, 0);
             act.ColumnDefinitions.Add(new ColumnDefinition());
             act.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             act.ColumnDefinitions.Add(new ColumnDefinition());
 
-            Border btnApply = MiniDrawerBtn("设为此刻记忆", true, delegate { ApplyHistoryRollback(); });
-            Grid.SetColumn(btnApply, 0);
-            act.Children.Add(btnApply);
+            Border btnApplyDesk = MiniDrawerBtn("立即应用到桌面", true, delegate { ApplyHistoryToDesktop(); });
+            Grid.SetColumn(btnApplyDesk, 0);
+            act.Children.Add(btnApplyDesk);
 
-            Border btnBack = MiniDrawerBtn("返回现状", false, delegate { CloseHistory(true); });
-            Grid.SetColumn(btnBack, 2);
-            act.Children.Add(btnBack);
+            Border btnOnlyMem = MiniDrawerBtn("仅设为记忆", false, delegate { ApplyHistoryRollback(); });
+            Grid.SetColumn(btnOnlyMem, 2);
+            act.Children.Add(btnOnlyMem);
 
             Grid.SetRow(act, 3);
             g.Children.Add(act);
@@ -3918,8 +4569,20 @@ namespace MoShou
 
             b.MouseEnter += delegate { b.BorderBrush = Ink.Br(Ink.Verm()); };
             b.MouseLeave += delegate { b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair()); };
-            b.MouseLeftButtonUp += delegate { onClick(); };
+            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; onClick(); };
             return b;
+        }
+
+        // 抽屉内即时反馈：避免仅写被抽屉遮住的底栏 tStatus，让用户每次点击都有明确可见提示
+        void ShowHistoryHint(string msg, bool alert)
+        {
+            if (tStatus != null) tStatus.Text = msg;
+            if (historyPathTxt != null)
+            {
+                historyPathTxt.Text = msg;
+                historyPathTxt.Foreground = Ink.Br(alert ? Ink.Verm() : Ink.Fg2());
+            }
         }
 
         void OpenHistory()
@@ -4168,17 +4831,543 @@ namespace MoShou
             dirOverlay.BeginAnimation(UIElement.OpacityProperty, a);
         }
 
+        // ---------- 宣纸 / 夜墨自定义确认浮层（替代原生直角白底 MessageBox） ----------
+        UIElement ConfirmOverlay()
+        {
+            confirmOverlay = new Grid();
+            confirmOverlay.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0xA8, 0x09, 0x09, 0x07)
+                : Ink.A(0x74, 0x17, 0x16, 0x0F));
+            confirmOverlay.Visibility = Visibility.Collapsed;
+            confirmOverlay.Opacity = 0;
+            Panel.SetZIndex(confirmOverlay, 90);
+            confirmOverlay.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e)
+            {
+                if (e.OriginalSource == confirmOverlay)
+                {
+                    ResolveInkConfirm(false);
+                    e.Handled = true;
+                }
+            };
+
+            confirmCard = new Border();
+            confirmCard.Width = 342;
+            confirmCard.HorizontalAlignment = HorizontalAlignment.Center;
+            confirmCard.VerticalAlignment = VerticalAlignment.Center;
+            confirmCard.CornerRadius = new CornerRadius(14);
+            confirmCard.Background = Ink.Br(Ink.Bg());
+            confirmCard.BorderBrush = Ink.Br(Ink.A(Ink.Dark ? (byte)0x38 : (byte)0x28, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            confirmCard.BorderThickness = new Thickness(1);
+            confirmCard.Padding = new Thickness(18, 16, 18, 16);
+            confirmCard.RenderTransformOrigin = new Point(0.5, 0.5);
+            confirmCardScale = new ScaleTransform(1.0, 1.0);
+            confirmCard.RenderTransform = confirmCardScale;
+
+            StackPanel sp = new StackPanel();
+
+            // 1. 标题行（矿物语义点 + 宋体标题）
+            StackPanel head = new StackPanel();
+            head.Orientation = Orientation.Horizontal;
+            head.VerticalAlignment = VerticalAlignment.Center;
+
+            confirmDot = new Ellipse();
+            confirmDot.Width = 7;
+            confirmDot.Height = 7;
+            confirmDot.Fill = Ink.Br(Ink.ByType("dir"));
+            confirmDot.Margin = new Thickness(0, 0, 8, 0);
+            confirmDot.VerticalAlignment = VerticalAlignment.Center;
+            head.Children.Add(confirmDot);
+
+            confirmTitleTxt = new TextBlock();
+            confirmTitleTxt.FontFamily = Ink.Serif;
+            confirmTitleTxt.FontSize = 14;
+            confirmTitleTxt.FontWeight = FontWeights.SemiBold;
+            confirmTitleTxt.Foreground = Ink.Br(Ink.Fg());
+            confirmTitleTxt.VerticalAlignment = VerticalAlignment.Center;
+            head.Children.Add(confirmTitleTxt);
+            sp.Children.Add(head);
+
+            // 2. 手绘双笔细分隔线（遵循 00-底本 铁线描规范）
+            Canvas sep = new Canvas();
+            sep.Width = 304;
+            sep.Height = 10;
+            sep.Margin = new Thickness(0, 8, 0, 6);
+            Rough.Pen(sep, 2, 5, 302, 5, Ink.Fg(), 1.05, 0.16, 0.75, 0.55, 7301, null);
+            Rough.Pen(sep, 2, 5, 302, 5, Ink.Fg(), 0.65, 0.08, 0.75, 0.55, 7302, null);
+            sp.Children.Add(sep);
+
+            // 3. 正文说明
+            confirmBodyTxt = new TextBlock();
+            confirmBodyTxt.FontFamily = Ink.Serif;
+            confirmBodyTxt.FontSize = 11.8;
+            confirmBodyTxt.LineHeight = 19;
+            confirmBodyTxt.Foreground = Ink.Br(Ink.Fg2());
+            confirmBodyTxt.TextWrapping = TextWrapping.Wrap;
+            sp.Children.Add(confirmBodyTxt);
+
+            // 4. 明细摘要卡（展示具体收纳/回溯对象）
+            confirmDetailBox = new Border();
+            confirmDetailBox.Margin = new Thickness(0, 10, 0, 0);
+            confirmDetailBox.Padding = new Thickness(11, 8, 11, 8);
+            confirmDetailBox.CornerRadius = new CornerRadius(8);
+            confirmDetailBox.Background = Ink.Br(Ink.Card());
+            confirmDetailBox.BorderBrush = Ink.Br(Ink.Hair());
+            confirmDetailBox.BorderThickness = new Thickness(1);
+
+            confirmDetailTxt = new TextBlock();
+            confirmDetailTxt.FontFamily = Ink.Mono;
+            confirmDetailTxt.FontSize = 10.5;
+            confirmDetailTxt.LineHeight = 17;
+            confirmDetailTxt.Foreground = Ink.Br(Ink.Fg());
+            confirmDetailTxt.TextWrapping = TextWrapping.Wrap;
+            confirmDetailBox.Child = confirmDetailTxt;
+            sp.Children.Add(confirmDetailBox);
+
+            // 4b. 命名输入框（用于永存棋谱命名与改名，默认隐藏）
+            confirmInputBox = new Border();
+            confirmInputBox.Margin = new Thickness(0, 10, 0, 0);
+            confirmInputBox.Padding = new Thickness(10, 6, 10, 6);
+            confirmInputBox.CornerRadius = new CornerRadius(8);
+            confirmInputBox.Background = Ink.Br(Ink.Card());
+            confirmInputBox.BorderBrush = Ink.Br(Ink.Hair());
+            confirmInputBox.BorderThickness = new Thickness(1);
+            confirmInputBox.Visibility = Visibility.Collapsed;
+
+            confirmInputTxt = new TextBox();
+            confirmInputTxt.FontFamily = Ink.Serif;
+            confirmInputTxt.FontSize = 12;
+            confirmInputTxt.Background = Brushes.Transparent;
+            confirmInputTxt.BorderThickness = new Thickness(0);
+            confirmInputTxt.Foreground = Ink.Br(Ink.Fg());
+            confirmInputTxt.CaretBrush = Ink.Br(Ink.Fg());
+            confirmInputTxt.SelectionBrush = Ink.Br(Ink.A(0x55, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B));
+            confirmInputTxt.MaxLength = 32;
+            confirmInputTxt.GotFocus += delegate { confirmInputBox.BorderBrush = Ink.Br(Ink.Verm()); };
+            confirmInputTxt.LostFocus += delegate { confirmInputBox.BorderBrush = Ink.Br(Ink.Hair()); };
+            confirmInputBox.Child = confirmInputTxt;
+            sp.Children.Add(confirmInputBox);
+
+            // 5. 安全提示弱字
+            confirmNoteTxt = new TextBlock();
+            confirmNoteTxt.Margin = new Thickness(0, 9, 0, 0);
+            confirmNoteTxt.FontFamily = Ink.Serif;
+            confirmNoteTxt.FontSize = 10;
+            confirmNoteTxt.LineHeight = 15.5;
+            confirmNoteTxt.Foreground = Ink.Br(Ink.Fg3());
+            confirmNoteTxt.TextWrapping = TextWrapping.Wrap;
+            sp.Children.Add(confirmNoteTxt);
+
+            // 6. 底部双按钮（随纸墨自动反转）
+            Grid btnRow = new Grid();
+            btnRow.Margin = new Thickness(0, 15, 0, 0);
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition());
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition());
+
+            Border btnOk = MakeConfirmBtn(true, out confirmOkTxt, delegate { ResolveInkConfirm(true); });
+            Grid.SetColumn(btnOk, 0);
+            btnRow.Children.Add(btnOk);
+
+            Border btnCancel = MakeConfirmBtn(false, out confirmCancelTxt, delegate { ResolveInkConfirm(false); });
+            Grid.SetColumn(btnCancel, 2);
+            btnRow.Children.Add(btnCancel);
+
+            sp.Children.Add(btnRow);
+            confirmCard.Child = sp;
+            confirmOverlay.Children.Add(confirmCard);
+            return confirmOverlay;
+        }
+
+        Border MakeConfirmBtn(bool isPrimary, out TextBlock labelOut, Action onClick)
+        {
+            Border b = new Border();
+            b.Height = 32;
+            b.CornerRadius = new CornerRadius(9);
+            b.Cursor = Cursors.Hand;
+            b.BorderThickness = new Thickness(1);
+            b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
+            b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
+
+            TextBlock tx = new TextBlock();
+            tx.FontFamily = Ink.Serif;
+            tx.FontSize = 12;
+            tx.HorizontalAlignment = HorizontalAlignment.Center;
+            tx.VerticalAlignment = VerticalAlignment.Center;
+            tx.Foreground = Ink.Br(isPrimary ? Ink.PrimaryFg() : Ink.Fg());
+            b.Child = tx;
+            labelOut = tx;
+
+            b.MouseEnter += delegate
+            {
+                b.BorderBrush = Ink.Br(Ink.Verm());
+                if (isPrimary) b.Background = Ink.Br(Ink.PrimaryHoverBg());
+                else b.Background = Ink.Br(Ink.A(0x10, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            };
+            b.MouseLeave += delegate
+            {
+                b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
+                b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
+            };
+            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; onClick(); };
+            return b;
+        }
+
+        void ShowInkConfirm(string title, string body, string detail, string note, string okText, string cancelText, bool isAbsorbAccent, Action<bool> onResult)
+        {
+            if (confirmOverlay == null)
+            {
+                if (onResult != null) onResult(false);
+                return;
+            }
+            confirmIsPrompt = false;
+            promptCallback = null;
+            confirmCallback = onResult;
+            if (confirmDot != null) confirmDot.Fill = Ink.Br(isAbsorbAccent ? Ink.ByType("dir") : Ink.Verm());
+            if (confirmTitleTxt != null) confirmTitleTxt.Text = title ?? "";
+            if (confirmBodyTxt != null) confirmBodyTxt.Text = body ?? "";
+            if (confirmInputBox != null) confirmInputBox.Visibility = Visibility.Collapsed;
+            if (confirmDetailBox != null && confirmDetailTxt != null)
+            {
+                if (string.IsNullOrEmpty(detail))
+                {
+                    confirmDetailBox.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    confirmDetailTxt.Text = detail;
+                    confirmDetailBox.Visibility = Visibility.Visible;
+                }
+            }
+            if (confirmNoteTxt != null)
+            {
+                confirmNoteTxt.Text = note ?? "";
+                confirmNoteTxt.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (confirmOkTxt != null) confirmOkTxt.Text = string.IsNullOrEmpty(okText) ? "确认" : okText;
+            if (confirmCancelTxt != null) confirmCancelTxt.Text = string.IsNullOrEmpty(cancelText) ? "取消" : cancelText;
+
+            OpenConfirmOverlayAnim();
+        }
+
+        void ShowInkPrompt(string title, string body, string defaultName, string note, string okText, string cancelText, Action<bool, string> onResult)
+        {
+            if (confirmOverlay == null)
+            {
+                if (onResult != null) onResult(false, defaultName);
+                return;
+            }
+            confirmIsPrompt = true;
+            confirmCallback = null;
+            promptCallback = onResult;
+            promptDefaultName = string.IsNullOrEmpty(defaultName) ? ("常驻棋谱 " + DateTime.Now.ToString("MM.dd HH:mm")) : defaultName;
+
+            if (confirmDot != null) confirmDot.Fill = Ink.Br(Ink.Verm());
+            if (confirmTitleTxt != null) confirmTitleTxt.Text = title ?? "";
+            if (confirmBodyTxt != null) confirmBodyTxt.Text = body ?? "";
+            if (confirmDetailBox != null) confirmDetailBox.Visibility = Visibility.Collapsed;
+            if (confirmInputBox != null && confirmInputTxt != null)
+            {
+                confirmInputBox.Visibility = Visibility.Visible;
+                confirmInputTxt.Text = promptDefaultName;
+            }
+            if (confirmNoteTxt != null)
+            {
+                confirmNoteTxt.Text = note ?? "";
+                confirmNoteTxt.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (confirmOkTxt != null) confirmOkTxt.Text = string.IsNullOrEmpty(okText) ? "确定" : okText;
+            if (confirmCancelTxt != null) confirmCancelTxt.Text = string.IsNullOrEmpty(cancelText) ? "取消" : cancelText;
+
+            OpenConfirmOverlayAnim();
+            if (confirmInputTxt != null)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate
+                {
+                    if (confirmInputTxt != null && confirmOverlay != null && confirmOverlay.Visibility == Visibility.Visible)
+                    {
+                        confirmInputTxt.Focus();
+                        confirmInputTxt.SelectAll();
+                    }
+                }));
+            }
+        }
+
+        void OpenConfirmOverlayAnim()
+        {
+            confirmOverlay.Visibility = Visibility.Visible;
+            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            confirmOverlay.BeginAnimation(UIElement.OpacityProperty, fade);
+
+            if (confirmCardScale != null)
+            {
+                DoubleAnimation sx = new DoubleAnimation(0.95, 1.0, TimeSpan.FromMilliseconds(200));
+                sx.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                DoubleAnimation sy = new DoubleAnimation(0.95, 1.0, TimeSpan.FromMilliseconds(200));
+                sy.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                confirmCardScale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                confirmCardScale.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+            }
+        }
+
+        void ResolveInkConfirm(bool ok)
+        {
+            if (confirmOverlay == null || confirmOverlay.Visibility != Visibility.Visible) return;
+            bool wasPrompt = confirmIsPrompt;
+            Action<bool> cb = confirmCallback;
+            Action<bool, string> pcb = promptCallback;
+            string entered = (confirmInputTxt != null) ? (confirmInputTxt.Text ?? "").Trim() : "";
+            string finalName = string.IsNullOrEmpty(entered) ? promptDefaultName : entered;
+
+            confirmCallback = null;
+            promptCallback = null;
+            confirmIsPrompt = false;
+
+            DoubleAnimation fade = new DoubleAnimation(confirmOverlay.Opacity, 0, TimeSpan.FromMilliseconds(140));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+            fade.Completed += delegate
+            {
+                if (confirmOverlay != null) confirmOverlay.Visibility = Visibility.Collapsed;
+                if (wasPrompt)
+                {
+                    if (pcb != null) pcb(ok, finalName);
+                }
+                else
+                {
+                    if (cb != null) cb(ok);
+                }
+            };
+            confirmOverlay.BeginAnimation(UIElement.OpacityProperty, fade);
+
+            if (confirmCardScale != null)
+            {
+                DoubleAnimation sx = new DoubleAnimation(1.0, 0.96, TimeSpan.FromMilliseconds(140));
+                sx.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+                DoubleAnimation sy = new DoubleAnimation(1.0, 0.96, TimeSpan.FromMilliseconds(140));
+                sy.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+                confirmCardScale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                confirmCardScale.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
+            }
+        }
+
         void PopulateHistory()
         {
             if (historyList == null) return;
             historyList.Children.Clear();
+            pinnedCache.Clear();
+            historyCache.Clear();
             if (historyPathTxt != null) historyPathTxt.Text = "存址: " + root;
 
-            string dir = System.IO.Path.Combine(root, "layouts");
-            if (!Directory.Exists(dir))
+            TextBlock loading = new TextBlock();
+            loading.Text = "正在读取常驻棋谱与历史记忆…";
+            loading.FontSize = 9.5;
+            loading.Foreground = Ink.Br(Ink.Fg3());
+            loading.Margin = new Thickness(2, 12, 2, 0);
+            historyList.Children.Add(loading);
+
+            int myGen = ++historyLoadGen;
+            string workRoot = root;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<HistoryCacheItem> loadedPinned = new List<HistoryCacheItem>();
+                List<HistoryCacheItem> loadedHist = new List<HistoryCacheItem>();
+                bool dirExists = false;
+                try
+                {
+                    // 1. 读取常驻棋谱（pinned\pin_*.json，永久保存）
+                    string pinDir = System.IO.Path.Combine(workRoot, "pinned");
+                    if (Directory.Exists(pinDir))
+                    {
+                        string[] pfiles = Directory.GetFiles(pinDir, "pin_*.json");
+                        Array.Sort(pfiles, StringComparer.OrdinalIgnoreCase);
+                        Array.Reverse(pfiles);
+                        for (int i = 0; i < pfiles.Length; i++)
+                        {
+                            string fp = pfiles[i];
+                            Snapshot ps = null;
+                            try { ps = JsonStore.Load(fp); } catch { }
+                            if (ps == null || ps.Items == null || ps.Items.Count == 0) continue;
+
+                            string ts = (ps.SavedAt != null && ps.SavedAt.Length >= 16)
+                                ? ps.SavedAt.Substring(5, 11).Replace("-", ".")
+                                : System.IO.Path.GetFileNameWithoutExtension(fp);
+                            string name = !string.IsNullOrEmpty(ps.Note) ? ps.Note : ("常驻棋谱 " + ts);
+                            HistoryCacheItem item = new HistoryCacheItem();
+                            item.IsPinned = true;
+                            item.FilePath = fp;
+                            item.Ts = ts;
+                            item.DisplayName = name;
+                            item.Label = name + "  ·  " + ps.Count + " 项";
+                            item.Snap = ps;
+                            loadedPinned.Add(item);
+                        }
+                    }
+
+                    // 2. 读取近期回溯（layouts\layout_*.json，自动留底最近 30 份）
+                    string dir = System.IO.Path.Combine(workRoot, "layouts");
+                    dirExists = Directory.Exists(dir);
+                    if (dirExists)
+                    {
+                        string[] files = Directory.GetFiles(dir, "layout_*.json");
+                        Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                        Array.Reverse(files);
+                        int limit = Math.Min(files.Length, 30);
+                        for (int i = 0; i < limit; i++)
+                        {
+                            string fp = files[i];
+                            Snapshot hs = null;
+                            try { hs = JsonStore.Load(fp); } catch { }
+                            if (hs == null || hs.Items == null || hs.Items.Count == 0) continue;
+
+                            string ts = (hs.SavedAt != null && hs.SavedAt.Length >= 16)
+                                ? hs.SavedAt.Substring(5, 11).Replace("-", ".")
+                                : System.IO.Path.GetFileNameWithoutExtension(fp);
+                            string name = !string.IsNullOrEmpty(hs.Note) ? hs.Note : ("棋谱 " + ts);
+                            string label = ts + "  ·  " + hs.Count + " 项" +
+                                (!string.IsNullOrEmpty(hs.Note) ? "  ·  " + hs.Note : "");
+
+                            HistoryCacheItem item = new HistoryCacheItem();
+                            item.IsPinned = false;
+                            item.FilePath = fp;
+                            item.Ts = ts;
+                            item.DisplayName = name;
+                            item.Label = label;
+                            item.Snap = hs;
+                            loadedHist.Add(item);
+                        }
+                    }
+                }
+                catch { }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (myGen != historyLoadGen || historyList == null) return;
+                    pinnedCache = loadedPinned;
+                    historyCache = loadedHist;
+                    RenderHistoryRows(dirExists);
+                }));
+            });
+        }
+
+        TextBlock MakeSectionHeader(string text, bool topSpace)
+        {
+            TextBlock h = new TextBlock();
+            h.Text = text;
+            h.FontFamily = Ink.Serif;
+            h.FontSize = 8.8;
+            h.Foreground = Ink.Br(Ink.Fg3());
+            h.Margin = new Thickness(4, topSpace ? 7 : 1, 4, 2);
+            return h;
+        }
+
+        TextBlock MakeRowActionLink(string text, bool isDanger, Action onClick)
+        {
+            TextBlock lk = new TextBlock();
+            lk.Text = text;
+            lk.FontFamily = Ink.Serif;
+            lk.FontSize = 8.8;
+            lk.Margin = new Thickness(8, 0, 0, 0);
+            lk.VerticalAlignment = VerticalAlignment.Center;
+            lk.Cursor = Cursors.Hand;
+            lk.Foreground = Ink.Br(Ink.Fg3());
+            lk.MouseEnter += delegate { lk.Foreground = Ink.Br(isDanger ? Ink.Verm() : Ink.Fg()); };
+            lk.MouseLeave += delegate { lk.Foreground = Ink.Br(Ink.Fg3()); };
+            lk.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e) { e.Handled = true; };
+            lk.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                onClick();
+            };
+            return lk;
+        }
+
+        void AddHistoryRowUI(HistoryCacheItem it)
+        {
+            bool selected = (previewPath != null && previewPath == it.FilePath);
+            Border row = new Border();
+            row.CornerRadius = new CornerRadius(5);
+            row.Padding = new Thickness(7, 4, 7, 4);
+            row.Margin = new Thickness(0, 1, 0, 1);
+            row.Cursor = Cursors.Hand;
+            row.Background = selected
+                ? Ink.Br(Ink.A(0x22, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B))
+                : Brushes.Transparent;
+
+            Grid rg = new Grid();
+            rg.ColumnDefinitions.Add(new ColumnDefinition());
+            rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            TextBlock tx = new TextBlock();
+            string prefix = it.IsPinned ? (selected ? "◆ " : "◇ ") : (selected ? "● " : "· ");
+            tx.Text = prefix + it.Label;
+            tx.FontFamily = it.IsPinned ? Ink.Serif : Ink.Mono;
+            tx.FontSize = it.IsPinned ? 10 : 9.3;
+            tx.VerticalAlignment = VerticalAlignment.Center;
+            tx.Foreground = Ink.Br(selected ? Ink.Verm() : (it.IsPinned ? Ink.Fg() : Ink.Fg2()));
+            tx.TextTrimming = TextTrimming.CharacterEllipsis;
+            Grid.SetColumn(tx, 0);
+            rg.Children.Add(tx);
+
+            StackPanel ops = new StackPanel();
+            ops.Orientation = Orientation.Horizontal;
+            ops.VerticalAlignment = VerticalAlignment.Center;
+            HistoryCacheItem cap = it;
+            if (it.IsPinned)
+            {
+                ops.Children.Add(MakeRowActionLink("改名", false, delegate { RenamePinnedItem(cap); }));
+                ops.Children.Add(MakeRowActionLink("取消", true, delegate { UnpinItem(cap); }));
+            }
+            else
+            {
+                ops.Children.Add(MakeRowActionLink("永存", false, delegate { PinHistoryItem(cap); }));
+            }
+            Grid.SetColumn(ops, 1);
+            rg.Children.Add(ops);
+
+            row.Child = rg;
+
+            row.MouseEnter += delegate
+            {
+                if (previewPath != cap.FilePath)
+                    row.Background = Ink.Br(Ink.A(0x10, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            };
+            row.MouseLeave += delegate
+            {
+                if (previewPath != cap.FilePath)
+                    row.Background = Brushes.Transparent;
+            };
+            row.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
+            row.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                previewSnap = cap.Snap;
+                previewPath = cap.FilePath;
+                shown.Clear();
+                for (int k = 0; k < cap.Snap.Items.Count; k++) shown.Add(cap.Snap.Items[k]);
+                if (tCount != null) tCount.Text = shown.Count + " 项";
+                DrawBoard();
+                string msg = cap.IsPinned
+                    ? ("已选中常驻棋谱「" + cap.DisplayName + "」· 点下方按钮即可应用或设为记忆")
+                    : ("已选中历史 " + cap.Ts + "（" + cap.Snap.Count + " 项）· 点下方按钮即可应用或设为记忆");
+                ShowHistoryHint(msg, false);
+                RenderHistoryRows(true);
+            };
+            historyList.Children.Add(row);
+        }
+
+        void RenderHistoryRows(bool dirExists)
+        {
+            if (historyList == null) return;
+            historyList.Children.Clear();
+            bool hasPinned = (pinnedCache != null && pinnedCache.Count > 0);
+            bool hasHist = (historyCache != null && historyCache.Count > 0);
+
+            if (!hasPinned && !hasHist)
             {
                 TextBlock empty = new TextBlock();
-                empty.Text = "暂无历史快照（每次「落子成记」会自动留底）";
+                empty.Text = dirExists ? "暂无快照 · 点右上角「＋ 永存当前」可永久珍藏此刻布局" : "暂无历史快照（每次「落子成记」会自动留底）";
                 empty.FontSize = 9.5;
                 empty.Foreground = Ink.Br(Ink.Fg3());
                 empty.Margin = new Thickness(2, 12, 2, 0);
@@ -4186,108 +5375,317 @@ namespace MoShou
                 return;
             }
 
-            string[] files = Directory.GetFiles(dir, "layout_*.json");
-            Array.Sort(files);
-            Array.Reverse(files);
-
-            if (files.Length == 0)
+            if (hasPinned)
             {
-                TextBlock empty = new TextBlock();
-                empty.Text = "暂无历史快照";
-                empty.FontSize = 9.5;
-                empty.Foreground = Ink.Br(Ink.Fg3());
-                empty.Margin = new Thickness(2, 12, 2, 0);
-                historyList.Children.Add(empty);
+                historyList.Children.Add(MakeSectionHeader("常驻棋谱 · 永存（" + pinnedCache.Count + "）", false));
+                for (int i = 0; i < pinnedCache.Count; i++) AddHistoryRowUI(pinnedCache[i]);
+            }
+
+            if (hasHist)
+            {
+                historyList.Children.Add(MakeSectionHeader("近期回溯 · 自动留底（" + historyCache.Count + "）", hasPinned));
+                for (int i = 0; i < historyCache.Count; i++) AddHistoryRowUI(historyCache[i]);
+            }
+        }
+
+        void PinCurrentLayout()
+        {
+            if (busy) return;
+            Snapshot source = (snap != null && snap.Items != null && snap.Items.Count > 0) ? snap : null;
+            string defName = "常驻棋谱 " + DateTime.Now.ToString("MM.dd HH:mm");
+            ShowInkPrompt(
+                "永存当前布局",
+                "为这份常驻棋谱取一个名字（例如「日常办公」「写作专注」），留空则保持默认名称。",
+                defName,
+                "常驻棋谱独立保存在 pinned\\ 目录，永不被自动回溯清理，可随时改名或取消永存。",
+                "永久保存",
+                "取消",
+                delegate (bool ok, string name)
+                {
+                    if (!ok) return;
+                    SaveSnapshotAsPinned(source, name);
+                });
+        }
+
+        void PinHistoryItem(HistoryCacheItem it)
+        {
+            if (busy || it == null || it.Snap == null) return;
+            string defName = !string.IsNullOrEmpty(it.Snap.Note) ? it.Snap.Note : ("常驻棋谱 " + it.Ts);
+            ShowInkPrompt(
+                "永存为常驻棋谱",
+                "将这份历史快照永久保存为常驻棋谱，留空则保持默认名称。",
+                defName,
+                "永存后置顶展示，不会因后续落子或布阵而被自动顶掉。",
+                "永久保存",
+                "取消",
+                delegate (bool ok, string name)
+                {
+                    if (!ok) return;
+                    SaveSnapshotAsPinned(it.Snap, name);
+                });
+        }
+
+        void SaveSnapshotAsPinned(Snapshot sourceOrNull, string pinName)
+        {
+            if (busy) return;
+            busy = true;
+            string workRoot = root;
+            if (tStatus != null) tStatus.Text = "正在永久保存常驻棋谱「" + pinName + "」…";
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    Snapshot src = sourceOrNull;
+                    if (src == null || src.Items == null || src.Items.Count == 0)
+                        src = Engine.Capture(pinName);
+
+                    Snapshot copy = new Snapshot();
+                    copy.SavedAt = string.IsNullOrEmpty(src.SavedAt) ? Engine.Today() : src.SavedAt;
+                    copy.Note = pinName;
+                    copy.ScreenW = src.ScreenW;
+                    copy.ScreenH = src.ScreenH;
+                    copy.Scale = src.Scale;
+                    copy.LogicalW = src.LogicalW;
+                    copy.LogicalH = src.LogicalH;
+                    copy.GridX0 = src.GridX0;
+                    copy.GridDx = src.GridDx;
+                    copy.GridY0 = src.GridY0;
+                    copy.GridDy = src.GridDy;
+                    copy.GridRows = src.GridRows;
+                    for (int i = 0; i < src.Items.Count; i++)
+                    {
+                        DeskIcon d = src.Items[i];
+                        copy.Items.Add(new DeskIcon { Index = d.Index, Name = d.Name, X = d.X, Y = d.Y });
+                    }
+                    copy.Count = copy.Items.Count;
+
+                    string pinDir = System.IO.Path.Combine(workRoot, "pinned");
+                    Directory.CreateDirectory(pinDir);
+                    string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+                    string path = System.IO.Path.Combine(pinDir, "pin_" + stamp + ".json");
+                    JsonStore.Save(path, copy);
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        busy = false;
+                        previewPath = path;
+                        previewSnap = copy;
+                        PopulateHistory();
+                        if (tStatus != null) tStatus.Text = "已永久保存常驻棋谱 · 「" + pinName + "」";
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        busy = false;
+                        if (tStatus != null) tStatus.Text = "永存失败 · " + ex.Message;
+                    }));
+                }
+            });
+        }
+
+        void RenamePinnedItem(HistoryCacheItem it)
+        {
+            if (busy || it == null || it.Snap == null) return;
+            ShowInkPrompt(
+                "重命名常驻棋谱",
+                "输入新的棋谱名称，留空则保持原名称。",
+                it.DisplayName,
+                "仅修改棋谱名称，不会改动任何桌面文件或图标坐标。",
+                "保存名称",
+                "取消",
+                delegate (bool ok, string newName)
+                {
+                    if (!ok) return;
+                    busy = true;
+                    string fp = it.FilePath;
+                    Snapshot s = it.Snap;
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            s.Note = newName;
+                            JsonStore.Save(fp, s);
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                busy = false;
+                                PopulateHistory();
+                                if (tStatus != null) tStatus.Text = "已将常驻棋谱改名为 · 「" + newName + "」";
+                            }));
+                        }
+                        catch (Exception ex)
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                busy = false;
+                                if (tStatus != null) tStatus.Text = "改名失败 · " + ex.Message;
+                            }));
+                        }
+                    });
+                });
+        }
+
+        void UnpinItem(HistoryCacheItem it)
+        {
+            if (busy || it == null) return;
+            ShowInkConfirm(
+                "取消永存棋谱",
+                "确定将常驻棋谱「" + it.DisplayName + "」从永存列表移除吗？",
+                "「" + it.DisplayName + "」  ·  " + (it.Snap != null ? it.Snap.Count : 0) + " 项",
+                "仅删除这份永存布局副本，绝不会影响您当前的桌面文件或图标。",
+                "确认取消永存",
+                "保留",
+                false,
+                delegate (bool ok)
+                {
+                    if (!ok) return;
+                    busy = true;
+                    string fp = it.FilePath;
+                    string dn = it.DisplayName;
+                    System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            if (File.Exists(fp)) File.Delete(fp);
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                busy = false;
+                                if (previewPath == fp)
+                                {
+                                    previewPath = null;
+                                    previewSnap = null;
+                                    RefreshMeta();
+                                    DrawBoard();
+                                }
+                                PopulateHistory();
+                                if (tStatus != null) tStatus.Text = "已取消永存 · 「" + dn + "」";
+                            }));
+                        }
+                        catch (Exception ex)
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                busy = false;
+                                if (tStatus != null) tStatus.Text = "取消永存失败 · " + ex.Message;
+                            }));
+                        }
+                    });
+                });
+        }
+
+        void ApplyHistoryToDesktop()
+        {
+            if (busy) { ShowHistoryHint("正在执行上一项操作，请稍候…", true); return; }
+            if (previewSnap == null)
+            {
+                ShowHistoryHint("请先在上方列表中点选一份棋谱或历史快照", true);
                 return;
             }
+            BeginBusy("应用棋谱");
+            Snapshot target = previewSnap;
+            string workRoot = root;
+            string label = !string.IsNullOrEmpty(target.Note)
+                ? ("「" + target.Note + "」")
+                : ((target.SavedAt != null && target.SavedAt.Length >= 16) ? target.SavedAt.Substring(5, 11).Replace("-", ".") : "所选棋谱");
+            ShowHistoryHint("正在应用 " + label + " 到桌面…", false);
 
-            int limit = Math.Min(files.Length, 30);
-            for (int i = 0; i < limit; i++)
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                string fp = files[i];
-                Snapshot hs = null;
-                try { hs = JsonStore.Load(fp); } catch { }
-                if (hs == null || hs.Items == null || hs.Items.Count == 0) continue;
-
-                string ts = (hs.SavedAt != null && hs.SavedAt.Length >= 16)
-                    ? hs.SavedAt.Substring(5, 11).Replace("-", ".")
-                    : System.IO.Path.GetFileNameWithoutExtension(fp);
-                string label = ts + "  ·  " + hs.Count + " 项" +
-                    (!string.IsNullOrEmpty(hs.Note) ? "  ·  " + hs.Note : "");
-
-                bool selected = (previewPath != null && previewPath == fp);
-                Border row = new Border();
-                row.CornerRadius = new CornerRadius(5);
-                row.Padding = new Thickness(8, 4, 8, 4);
-                row.Margin = new Thickness(0, 1, 0, 1);
-                row.Cursor = Cursors.Hand;
-                row.Background = selected
-                    ? Ink.Br(Ink.A(0x22, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B))
-                    : Brushes.Transparent;
-
-                TextBlock tx = new TextBlock();
-                tx.Text = (selected ? "● " : "· ") + label;
-                tx.FontFamily = Ink.Mono;
-                tx.FontSize = 9.5;
-                tx.Foreground = Ink.Br(selected ? Ink.Verm() : Ink.Fg2());
-                tx.TextTrimming = TextTrimming.CharacterEllipsis;
-                row.Child = tx;
-
-                Snapshot capSnap = hs;
-                string capFp = fp;
-                string capTs = ts;
-                row.MouseEnter += delegate
+                try
                 {
-                    if (previewPath != capFp)
-                        row.Background = Ink.Br(Ink.A(0x10, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
-                };
-                row.MouseLeave += delegate
+                    // 应用前先留底当前真实桌面，确保 100% 可回溯
+                    Snapshot before = Engine.Capture("切换前 " + DateTime.Now.ToString("HH:mm"));
+                    if (before != null && before.Items != null && before.Items.Count > 0)
+                        Engine.Backup(workRoot, before);
+
+                    bool blockedAuto = false;
+                    int drift = 0;
+                    int moved = ApplyDesktopExact(target, out blockedAuto, out drift);
+                    if (blockedAuto)
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            ShowHistoryHint("桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选后再试", true);
+                            EndBusy();
+                        }));
+                        return;
+                    }
+
+                    JsonStore.Save(System.IO.Path.Combine(workRoot, "layout_snapshot.json"), target);
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        CloseHistory(false);
+                        ApplyLoadedSnapshotToUi(target);
+                        DrawBoard();
+                        AnimRestore();
+                        if (tStatus != null)
+                        {
+                            if (moved <= 0) tStatus.Text = "桌面已与 " + label + " 一致";
+                            else tStatus.Text = "已应用 " + label + " 到桌面 · 移动 " + moved + " 项（原布局已留底）";
+                        }
+                        EndBusy();
+                    }));
+                }
+                catch (Exception ex)
                 {
-                    if (previewPath != capFp)
-                        row.Background = Brushes.Transparent;
-                };
-                row.MouseLeftButtonUp += delegate
-                {
-                    previewSnap = capSnap;
-                    previewPath = capFp;
-                    shown.Clear();
-                    for (int k = 0; k < capSnap.Items.Count; k++) shown.Add(capSnap.Items[k]);
-                    if (tCount != null) tCount.Text = shown.Count + " 项";
-                    DrawBoard();
-                    if (tStatus != null) tStatus.Text = "预览历史 · " + capTs + " · " + capSnap.Count + " 项（未改动桌面）";
-                    PopulateHistory();
-                };
-                historyList.Children.Add(row);
-            }
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ShowHistoryHint("应用棋谱失败 · " + ex.Message, true);
+                        EndBusy();
+                    }));
+                }
+            });
         }
 
         void ApplyHistoryRollback()
         {
+            if (busy) { ShowHistoryHint("正在执行上一项操作，请稍候…", true); return; }
             if (previewSnap == null)
             {
-                if (tStatus != null) tStatus.Text = "请先在列表中点选一份历史快照";
+                ShowHistoryHint("请先在上方列表中点选一份棋谱或历史快照", true);
                 return;
             }
-            try
-            {
-                // 回溯前先把当前活跃快照留底到 layouts\，确保回溯本身 100% 可逆
-                Snapshot cur = Engine.LoadSnapshot(root);
-                if (cur != null && cur.Items != null && cur.Items.Count > 0)
-                    Engine.Backup(root, cur);
+            BeginBusy("设为记忆");
+            Snapshot target = previewSnap;
+            string workRoot = root;
+            string ts = !string.IsNullOrEmpty(target.Note)
+                ? ("「" + target.Note + "」")
+                : ((target.SavedAt != null && target.SavedAt.Length >= 16) ? target.SavedAt.Substring(5, 11).Replace("-", ".") : "所选时刻");
+            ShowHistoryHint("正在设为活跃记忆 " + ts + "…", false);
 
-                JsonStore.Save(System.IO.Path.Combine(root, "layout_snapshot.json"), previewSnap);
-                string ts = (previewSnap.SavedAt != null && previewSnap.SavedAt.Length >= 16)
-                    ? previewSnap.SavedAt.Substring(5, 11).Replace("-", ".") : "所选时刻";
-                CloseHistory(false);
-                RefreshMeta();
-                DrawBoard();
-                AnimSave();
-                if (tStatus != null) tStatus.Text = "已回溯记忆至 " + ts + " · 点「归位」可应用到桌面";
-            }
-            catch (Exception ex)
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                if (tStatus != null) tStatus.Text = "回溯失败 · " + ex.Message;
-            }
+                try
+                {
+                    // 回溯前先把当前活跃快照留底到 layouts\，确保回溯本身 100% 可逆
+                    Snapshot cur = Engine.LoadSnapshot(workRoot);
+                    if (cur != null && cur.Items != null && cur.Items.Count > 0)
+                        Engine.Backup(workRoot, cur);
+
+                    JsonStore.Save(System.IO.Path.Combine(workRoot, "layout_snapshot.json"), target);
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        CloseHistory(false);
+                        ApplyLoadedSnapshotToUi(target);
+                        DrawBoard();
+                        AnimSave();
+                        if (tStatus != null) tStatus.Text = "已设为记忆 " + ts + " · 点「归位」可应用到桌面";
+                        EndBusy();
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ShowHistoryHint("设为记忆失败 · " + ex.Message, true);
+                        EndBusy();
+                    }));
+                }
+            });
         }
 
         void ChangeStorageDir()
@@ -5247,6 +6645,22 @@ namespace MoShou
             catch { }
         }
 
+        void ApplyLoadedSnapshotToUi(Snapshot loaded)
+        {
+            Ink.ResetIndex();
+            snap = loaded;
+            tRes.Text = (snap != null) ? snap.ScreenW + " × " + snap.ScreenH : "";
+            tScale.Text = (snap != null && snap.Scale > 0)
+                          ? ((int)Math.Round(snap.Scale * 100)) + "%" : "";
+            shown.Clear();
+            if (snap != null && snap.Items != null)
+            {
+                for (int i = 0; i < snap.Items.Count; i++) shown.Add(snap.Items[i]);
+            }
+            tCount.Text = shown.Count + " 项";
+            if (tCalDate != null) tCalDate.Text = DateTime.Now.ToString("MM.dd");
+        }
+
         void RefreshMeta()
         {
             try
@@ -5610,7 +7024,7 @@ namespace MoShou
         void TogglePaper()
         {
             if (busy) return;
-            busy = true;
+            BeginBusy("切换材质");
             DisarmAll();
             if (draftDirty) ExitDraftUi();
 
@@ -5621,8 +7035,16 @@ namespace MoShou
             veilLayer.Width = w;
             veilLayer.Height = h;
 
-            if (!Ink.Dark) DropInk(w, h);
-            else RollPaper(w, h);
+            try
+            {
+                if (!Ink.Dark) DropInk(w, h);
+                else RollPaper(w, h);
+            }
+            catch
+            {
+                veilLayer.Children.Clear();
+                EndBusy();
+            }
         }
 
         // 宣纸 → 夜墨：先快后慢宣纸吃墨（QuarticEase Out）+ Catmull-Rom 真曲线，全程 ~1.22s
@@ -5691,7 +7113,7 @@ namespace MoShou
                             st.BeginAnimation(ScaleTransform.ScaleYProperty, gx);
                         }
                     }
-                    Pause(640, delegate { veilLayer.Children.Clear(); busy = false; TrimMemory(); });
+                    Pause(640, delegate { veilLayer.Children.Clear(); EndBusy(); TrimMemory(); });
                 });
             });
         }
@@ -5765,7 +7187,7 @@ namespace MoShou
                 {
                     DoubleAnimation outA = new DoubleAnimation(0, h + 3, TimeSpan.FromMilliseconds(230));
                     outA.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
-                    outA.Completed += delegate { veilLayer.Children.Clear(); busy = false; TrimMemory(); };
+                    outA.Completed += delegate { veilLayer.Children.Clear(); EndBusy(); TrimMemory(); };
                     ty.BeginAnimation(TranslateTransform.YProperty, outA);
                 });
             };
@@ -5861,7 +7283,7 @@ namespace MoShou
         {
             if (busy) return;
             DisarmAll();
-            busy = true;
+            BeginBusy("落子成记");
             if (tStatus != null) tStatus.Text = "正在扫描桌面坐标…";
             string targetRoot = root;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -5873,13 +7295,11 @@ namespace MoShou
                     Engine.Backup(targetRoot, s);
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        shown.Clear();
-                        for (int i = 0; i < s.Items.Count; i++) shown.Add(s.Items[i]);
-                        RefreshMeta();
+                        ApplyLoadedSnapshotToUi(s);
                         DrawBoard();
                         AnimSave();
                         if (tStatus != null) tStatus.Text = "已落子成记 · " + s.Count + " 项 · " + s.ScreenW + "×" + s.ScreenH;
-                        busy = false;
+                        EndBusy();
                     }));
                 }
                 catch (Exception ex)
@@ -5887,7 +7307,7 @@ namespace MoShou
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         if (tStatus != null) tStatus.Text = "保存失败 · " + ex.Message;
-                        busy = false;
+                        EndBusy();
                     }));
                 }
             });
@@ -5978,9 +7398,9 @@ namespace MoShou
             Snapshot s = Engine.LoadSnapshot(root);
             if (s == null) { if (tStatus != null) tStatus.Text = "还没有记忆，先点「落子成记」"; return; }
 
-            busy = true;
             if (!armed)
             {
+                BeginBusy("比对布局");
                 if (tStatus != null) tStatus.Text = "正在比对桌面布局与收纳账本…";
                 string dataRoot = root;
                 System.Threading.ThreadPool.QueueUserWorkItem(delegate
@@ -5993,7 +7413,7 @@ namespace MoShou
                         List<AbsorbEntry> restorable = FindRestorableAbsorbs(dataRoot, s, cur);
                         Dispatcher.BeginInvoke(new Action(delegate
                         {
-                            busy = false;
+                            EndBusy();
                             if (diff.MoveIndices.Count == 0 && diff.NewOnes.Count == 0 && restorable.Count == 0)
                             {
                                 if (tStatus != null) tStatus.Text = "已与记忆一致，无需改动";
@@ -6030,25 +7450,47 @@ namespace MoShou
                 return;
             }
 
-            // 二次确认：若检测到曾由墨守收纳进文件夹的文件，先显式询问是否一并移回桌面原位
+            // 二次确认：若检测到曾由墨守收纳进文件夹的文件，用宣纸/夜墨确认浮层询问是否一并吐回桌面原位
             Snapshot snapToApply = pending;
             List<AbsorbEntry> toRestoreAbs = pendingRestorable;
             pending = null;
             pendingRestorable = null;
             armed = false;
 
-            bool restoreFromFolders = false;
             if (toRestoreAbs != null && toRestoreAbs.Count > 0)
             {
-                string sample = "「" + toRestoreAbs[0].SrcName + "」←「" + toRestoreAbs[0].FolderName + "」";
-                if (toRestoreAbs.Count > 1) sample += " 等 " + toRestoreAbs.Count + " 项";
-                MessageBoxResult cf = MessageBox.Show(
-                    "检测到有 " + toRestoreAbs.Count + " 个文件此前由墨守收纳进文件夹（" + sample + "）。\n\n" +
-                    "是否一并将它们安全移回桌面，并精准归位到原坐标？（已有同名文件时会自动重命名防覆盖，绝不删文件）",
-                    "从文件夹回溯文件", MessageBoxButton.YesNo, MessageBoxImage.Question);
-                restoreFromFolders = (cf == MessageBoxResult.Yes);
+                System.Text.StringBuilder detail = new System.Text.StringBuilder();
+                int showCnt = Math.Min(toRestoreAbs.Count, 3);
+                for (int i = 0; i < showCnt; i++)
+                {
+                    if (i > 0) detail.Append("\n");
+                    detail.Append("「").Append(toRestoreAbs[i].SrcName).Append("」  ←  「").Append(toRestoreAbs[i].FolderName).Append("」");
+                }
+                if (toRestoreAbs.Count > 3)
+                    detail.Append("\n…… 等共 ").Append(toRestoreAbs.Count).Append(" 项");
+
+                ShowInkConfirm(
+                    "从文件夹回溯文件",
+                    "检测到有 " + toRestoreAbs.Count + " 个文件此前由墨守收纳进文件夹。是否一并将它们安全移回桌面，并精准归位到原坐标？",
+                    detail.ToString(),
+                    "已有同名文件时会自动重命名防覆盖，绝不删文件。点右侧按钮则仅归位桌面已有图标。",
+                    "一并吐回并归位",
+                    "仅归位桌面图标",
+                    false,
+                    delegate (bool restoreFromFolders)
+                    {
+                        ExecuteRestoreApply(snapToApply, toRestoreAbs, restoreFromFolders);
+                    });
+                return;
             }
 
+            ExecuteRestoreApply(snapToApply, toRestoreAbs, false);
+        }
+
+        void ExecuteRestoreApply(Snapshot snapToApply, List<AbsorbEntry> toRestoreAbs, bool restoreFromFolders)
+        {
+            if (busy || snapToApply == null) return;
+            BeginBusy("桌面归位");
             btnRestore.Label.Text = "归位中…";
             btnRestore.SetPrimary(false);
             if (tStatus != null) tStatus.Text = restoreFromFolders ? "正在从文件夹吐回文件并协调归位…" : "正在将图标归回原位…";
@@ -6098,7 +7540,7 @@ namespace MoShou
                         {
                             if (tStatus != null)
                                 tStatus.Text = "桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选「自动排列图标」后再归位";
-                            busy = false;
+                            EndBusy();
                             return;
                         }
                         RefreshMeta();
@@ -6116,7 +7558,7 @@ namespace MoShou
                             else if (drift > 0) tStatus.Text = "已归位 " + moved + " 项（仍有 " + drift + " 项受系统网格微调）";
                             else tStatus.Text = "已精准归位 · 共移动 " + moved + " 项";
                         }
-                        busy = false;
+                        EndBusy();
                     }));
                 }
                 catch (Exception ex)
@@ -6125,7 +7567,7 @@ namespace MoShou
                     {
                         DisarmAll();
                         if (tStatus != null) tStatus.Text = "归位失败 · " + ex.Message;
-                        busy = false;
+                        EndBusy();
                     }));
                 }
             });
