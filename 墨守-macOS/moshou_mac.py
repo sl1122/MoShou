@@ -224,7 +224,7 @@ def _parse_snap_time(ts):
     return None
 
 
-def _wait_desktop_names_state(names, expect_present, max_wait=2.2, poll=0.15):
+def _wait_desktop_names_state(names, expect_present, max_wait=2.2, poll=0.06):
     if not IS_MAC or not names:
         return True
     deadline = time.time() + max_wait
@@ -498,7 +498,7 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                             if changed:
                                 with open(jpath, "w", encoding="utf-8") as jf:
                                     json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
-                                _wait_desktop_names_state(expected_names, True, max_wait=2.5, poll=0.15)
+                                _wait_desktop_names_state(expected_names, True, max_wait=2.2, poll=0.06)
                         except Exception:
                             pass
                 apply_list = list(snap["items"]) + extra_coords
@@ -572,7 +572,7 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
                                 json.dump(jlist[-120:], jf, ensure_ascii=False, indent=2)
                         except Exception:
                             pass
-                        _wait_desktop_names_state(absorbed_names, False, max_wait=1.8, poll=0.12)
+                        _wait_desktop_names_state(absorbed_names, False, max_wait=1.8, poll=0.06)
                         items = [it for it in items if it.get("n") not in absorbed_names]
                     apply_desktop_positions(items)
                 next_snap = {

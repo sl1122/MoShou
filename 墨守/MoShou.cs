@@ -890,7 +890,7 @@ namespace MoShou
             SizeChanged += delegate { ApplyFit(); };
             StateChanged += delegate
             {
-                if (WindowState == WindowState.Minimized) TrimMemory();
+                if (WindowState == WindowState.Minimized) ScheduleTrimMemory();
             };
 
             KeyDown += delegate (object s, KeyEventArgs e)
@@ -1197,7 +1197,7 @@ namespace MoShou
                 }
             }
 
-            System.Threading.Thread.Sleep(110);
+            System.Threading.Thread.Sleep(50);
             try
             {
                 List<DeskIcon> after = Desk.Scan();
@@ -1221,6 +1221,15 @@ namespace MoShou
                     (IntPtr)(-1), (IntPtr)(-1));
             }
             catch { }
+        }
+
+        // 避开动画高峰：延迟 1.8 秒后在后台线程静默整理内存，彻底杜绝 UI 线程 GC 掉帧/吞动画
+        void ScheduleTrimMemory()
+        {
+            Pause(1800, delegate
+            {
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate { TrimMemory(); });
+            });
         }
 
         static double GetWorkingSetMB()
@@ -3288,8 +3297,8 @@ namespace MoShou
                         if (absorbedOk > 0)
                         {
                             SaveAbsorbJournal(workRoot, journal);
-                            // 轮询等待 Explorer 真正把已移走的文件图标从桌面撤掉（最长 1800ms），避免回扫残留畸形坐标
-                            WaitDesktopNamesState(absorbedNames, false, 1800, 120);
+                            // 高频轮询等待 Explorer 真正把已移走的文件图标从桌面撤掉（60ms 步长，最长 1800ms），避免回扫残留畸形坐标
+                            WaitDesktopNamesState(absorbedNames, false, 1800, 60);
                         }
                     }
 
@@ -4626,6 +4635,15 @@ namespace MoShou
             return historyOverlay;
         }
 
+        static void AnimatePressScale(ScaleTransform st, double toScale, int ms)
+        {
+            if (st == null) return;
+            DoubleAnimation a = new DoubleAnimation(toScale, TimeSpan.FromMilliseconds(ms));
+            a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            st.BeginAnimation(ScaleTransform.ScaleXProperty, a);
+            st.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+        }
+
         Border MiniDrawerBtn(string text, bool isPrimary, Action onClick)
         {
             Border b = new Border();
@@ -4635,6 +4653,9 @@ namespace MoShou
             b.BorderThickness = new Thickness(1);
             b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
             b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
+            b.RenderTransformOrigin = new Point(0.5, 0.5);
+            ScaleTransform st = new ScaleTransform(1.0, 1.0);
+            b.RenderTransform = st;
 
             TextBlock tx = new TextBlock();
             tx.Text = text;
@@ -4645,10 +4666,29 @@ namespace MoShou
             tx.Foreground = Ink.Br(isPrimary ? Ink.PrimaryFg() : Ink.Fg());
             b.Child = tx;
 
-            b.MouseEnter += delegate { b.BorderBrush = Ink.Br(Ink.Verm()); };
-            b.MouseLeave += delegate { b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair()); };
-            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
-            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; onClick(); };
+            b.MouseEnter += delegate
+            {
+                b.BorderBrush = Ink.Br(Ink.Verm());
+                if (isPrimary) b.Background = Ink.Br(Ink.PrimaryHoverBg());
+                else b.Background = Ink.Br(Ink.A(0x0E, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            };
+            b.MouseLeave += delegate
+            {
+                b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
+                b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
+                AnimatePressScale(st, 1.0, 120);
+            };
+            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(st, 0.965, 65);
+            };
+            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(st, 1.0, 130);
+                onClick();
+            };
             return b;
         }
 
@@ -4673,14 +4713,23 @@ namespace MoShou
             PopulateHistory();
 
             historyOverlay.Visibility = Visibility.Visible;
-            DoubleAnimation a = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200));
+            DoubleAnimation a = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180));
             a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
             historyOverlay.BeginAnimation(UIElement.OpacityProperty, a);
         }
 
         void CloseHistory(bool restoreCurrent)
         {
-            if (historyOverlay == null || historyOverlay.Visibility != Visibility.Visible) return;
+            CloseHistory(restoreCurrent, null);
+        }
+
+        void CloseHistory(bool restoreCurrent, Action onClosed)
+        {
+            if (historyOverlay == null || historyOverlay.Visibility != Visibility.Visible)
+            {
+                if (onClosed != null) onClosed();
+                return;
+            }
             previewSnap = null;
             previewPath = null;
             if (restoreCurrent)
@@ -4689,13 +4738,14 @@ namespace MoShou
                 DrawBoard();
                 if (tStatus != null) tStatus.Text = "只动坐标 · 不动文件";
             }
-            DoubleAnimation a = new DoubleAnimation(historyOverlay.Opacity, 0, TimeSpan.FromMilliseconds(160));
+            DoubleAnimation a = new DoubleAnimation(historyOverlay.Opacity, 0, TimeSpan.FromMilliseconds(140));
             a.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
             a.Completed += delegate
             {
                 if (historyOverlay != null) historyOverlay.Visibility = Visibility.Collapsed;
                 if (historyList != null) historyList.Children.Clear();
-                TrimMemory();
+                if (onClosed != null) onClosed();
+                ScheduleTrimMemory();
             };
             historyOverlay.BeginAnimation(UIElement.OpacityProperty, a);
         }
@@ -4904,7 +4954,7 @@ namespace MoShou
             a.Completed += delegate
             {
                 if (dirOverlay != null) dirOverlay.Visibility = Visibility.Collapsed;
-                TrimMemory();
+                ScheduleTrimMemory();
             };
             dirOverlay.BeginAnimation(UIElement.OpacityProperty, a);
         }
@@ -5065,6 +5115,9 @@ namespace MoShou
             b.BorderThickness = new Thickness(1);
             b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
             b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
+            b.RenderTransformOrigin = new Point(0.5, 0.5);
+            ScaleTransform st = new ScaleTransform(1.0, 1.0);
+            b.RenderTransform = st;
 
             TextBlock tx = new TextBlock();
             tx.FontFamily = Ink.Serif;
@@ -5085,9 +5138,19 @@ namespace MoShou
             {
                 b.BorderBrush = Ink.Br(isPrimary ? Ink.PrimaryBorder() : Ink.Hair());
                 b.Background = Ink.Br(isPrimary ? Ink.PrimaryBg() : Brushes.Transparent.Color);
+                AnimatePressScale(st, 1.0, 120);
             };
-            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; };
-            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev) { ev.Handled = true; onClick(); };
+            b.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(st, 0.965, 65);
+            };
+            b.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(st, 1.0, 130);
+                onClick();
+            };
             return b;
         }
 
@@ -5661,13 +5724,77 @@ namespace MoShou
                 ShowHistoryHint("请先在上方列表中点选一份棋谱或历史快照", true);
                 return;
             }
-            BeginBusy("应用棋谱");
+            BeginBusy("检查棋谱");
             Snapshot target = previewSnap;
             string workRoot = root;
             string label = !string.IsNullOrEmpty(target.Note)
                 ? ("「" + target.Note + "」")
                 : ((target.SavedAt != null && target.SavedAt.Length >= 16) ? target.SavedAt.Substring(5, 11).Replace("-", ".") : "所选棋谱");
-            ShowHistoryHint("正在应用 " + label + " 到桌面…", false);
+            ShowHistoryHint("正在比对 " + label + " 与收纳账本…", false);
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    List<DeskIcon> live = Desk.Scan();
+                    List<AbsorbEntry> restorable = FindRestorableAbsorbs(workRoot, target, live);
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        EndBusy();
+                        if (restorable != null && restorable.Count > 0)
+                        {
+                            System.Text.StringBuilder detail = new System.Text.StringBuilder();
+                            int showCnt = Math.Min(restorable.Count, 3);
+                            for (int i = 0; i < showCnt; i++)
+                            {
+                                if (i > 0) detail.Append("\n");
+                                detail.Append("「").Append(restorable[i].SrcName).Append("」  ←  「").Append(restorable[i].FolderName).Append("」");
+                            }
+                            if (restorable.Count > 3)
+                                detail.Append("\n…… 等共 ").Append(restorable.Count).Append(" 项");
+
+                            ShowInkConfirm(
+                                "从文件夹回溯文件",
+                                "检测到有 " + restorable.Count + " 个文件在 " + label + " 之后被收纳进了文件夹。是否一并安全吐回桌面并精准归位？",
+                                detail.ToString(),
+                                "已有同名文件时会自动重命名防覆盖，绝不删文件。点右侧按钮则仅归位桌面已有图标。",
+                                "一并吐回并应用",
+                                "仅应用桌面图标",
+                                false,
+                                delegate (bool restoreFromFolders)
+                                {
+                                    ExecuteApplyHistoryToDesktop(target, label, restorable, restoreFromFolders);
+                                });
+                            return;
+                        }
+                        ExecuteApplyHistoryToDesktop(target, label, null, false);
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ShowHistoryHint("应用棋谱失败 · " + ex.Message, true);
+                        EndBusy();
+                    }));
+                }
+            });
+        }
+
+        void ExecuteApplyHistoryToDesktop(Snapshot target, string label, List<AbsorbEntry> toRestoreAbs, bool restoreFromFolders)
+        {
+            if (busy || target == null) return;
+            BeginBusy("应用棋谱");
+            string workRoot = root;
+
+            // 先立即平滑收起抽屉并展示棋盘，让用户立刻看到跟手反馈与进度，不挡住后续归位动画
+            CloseHistory(false);
+            ApplyLoadedSnapshotToUi(target);
+            DrawBoard();
+            if (tStatus != null)
+                tStatus.Text = restoreFromFolders
+                    ? ("正在吐回文件并应用 " + label + " 到桌面…")
+                    : ("正在应用 " + label + " 到桌面…");
 
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
@@ -5678,14 +5805,87 @@ namespace MoShou
                     if (before != null && before.Items != null && before.Items.Count > 0)
                         Engine.Backup(workRoot, before);
 
+                    List<AbsorbEntry> restoredDone = new List<AbsorbEntry>();
+                    HashSet<string> expectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    Dictionary<string, DeskIcon> extraRestoreCoords = new Dictionary<string, DeskIcon>(StringComparer.OrdinalIgnoreCase);
+
+                    if (restoreFromFolders && toRestoreAbs != null && toRestoreAbs.Count > 0)
+                    {
+                        List<AbsorbEntry> journal = LoadAbsorbJournal(workRoot);
+                        for (int i = 0; i < toRestoreAbs.Count; i++)
+                        {
+                            try
+                            {
+                                string actualDispName;
+                                if (RestoreAbsorbedItemToDesktop(toRestoreAbs[i], out actualDispName))
+                                {
+                                    restoredDone.Add(toRestoreAbs[i]);
+                                    if (!string.IsNullOrEmpty(actualDispName)) expectedNames.Add(actualDispName);
+                                    if (!string.IsNullOrEmpty(actualDispName) &&
+                                        !actualDispName.Equals(toRestoreAbs[i].SrcName, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        int tx = toRestoreAbs[i].OldX, ty = toRestoreAbs[i].OldY;
+                                        for (int k = 0; k < target.Items.Count; k++)
+                                        {
+                                            if (target.Items[k].Name.Equals(toRestoreAbs[i].SrcName, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                tx = target.Items[k].X;
+                                                ty = target.Items[k].Y;
+                                                break;
+                                            }
+                                        }
+                                        extraRestoreCoords[actualDispName] = new DeskIcon { Name = actualDispName, X = tx, Y = ty };
+                                    }
+                                    for (int j = journal.Count - 1; j >= 0; j--)
+                                    {
+                                        if (!journal[j].Restored && journal[j].DstPath.Equals(toRestoreAbs[i].DstPath, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            journal[j].Restored = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                        if (restoredDone.Count > 0)
+                        {
+                            SaveAbsorbJournal(workRoot, journal);
+                            // 高频轮询（60ms）确认吐回文件在桌面现身即刻放行
+                            WaitDesktopNamesState(expectedNames, true, 2200, 60);
+                        }
+                    }
+
+                    Snapshot effectiveSnap = target;
+                    if (extraRestoreCoords.Count > 0)
+                    {
+                        effectiveSnap = new Snapshot();
+                        effectiveSnap.SavedAt = target.SavedAt;
+                        effectiveSnap.Note = target.Note;
+                        effectiveSnap.ScreenW = target.ScreenW;
+                        effectiveSnap.ScreenH = target.ScreenH;
+                        effectiveSnap.Scale = target.Scale;
+                        effectiveSnap.LogicalW = target.LogicalW;
+                        effectiveSnap.LogicalH = target.LogicalH;
+                        effectiveSnap.GridX0 = target.GridX0;
+                        effectiveSnap.GridDx = target.GridDx;
+                        effectiveSnap.GridY0 = target.GridY0;
+                        effectiveSnap.GridDy = target.GridDy;
+                        effectiveSnap.GridRows = target.GridRows;
+                        for (int k = 0; k < target.Items.Count; k++) effectiveSnap.Items.Add(target.Items[k]);
+                        foreach (KeyValuePair<string, DeskIcon> kv in extraRestoreCoords) effectiveSnap.Items.Add(kv.Value);
+                        effectiveSnap.Count = effectiveSnap.Items.Count;
+                    }
+
                     bool blockedAuto = false;
                     int drift = 0;
-                    int moved = ApplyDesktopExact(target, out blockedAuto, out drift);
+                    int moved = ApplyDesktopExact(effectiveSnap, out blockedAuto, out drift);
                     if (blockedAuto)
                     {
                         Dispatcher.BeginInvoke(new Action(delegate
                         {
-                            ShowHistoryHint("桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选后再试", true);
+                            if (tStatus != null)
+                                tStatus.Text = "桌面已开启「自动排列图标」· 请右键桌面→查看→取消勾选后再试";
                             EndBusy();
                         }));
                         return;
@@ -5695,13 +5895,13 @@ namespace MoShou
 
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        CloseHistory(false);
-                        ApplyLoadedSnapshotToUi(target);
-                        DrawBoard();
-                        AnimRestore();
+                        if (restoredDone.Count > 0) AnimRestoreFromFolder(restoredDone);
+                        else AnimRestore();
                         if (tStatus != null)
                         {
-                            if (moved <= 0) tStatus.Text = "桌面已与 " + label + " 一致";
+                            if (restoredDone.Count > 0)
+                                tStatus.Text = "已从文件夹吐回 " + restoredDone.Count + " 项并应用 " + label + "（移动 " + moved + " 项）";
+                            else if (moved <= 0) tStatus.Text = "桌面已与 " + label + " 一致";
                             else tStatus.Text = "已应用 " + label + " 到桌面 · 移动 " + moved + " 项（原布局已留底）";
                         }
                         EndBusy();
@@ -5711,7 +5911,7 @@ namespace MoShou
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        ShowHistoryHint("应用棋谱失败 · " + ex.Message, true);
+                        if (tStatus != null) tStatus.Text = "应用棋谱失败 · " + ex.Message;
                         EndBusy();
                     }));
                 }
@@ -5732,7 +5932,12 @@ namespace MoShou
             string ts = !string.IsNullOrEmpty(target.Note)
                 ? ("「" + target.Note + "」")
                 : ((target.SavedAt != null && target.SavedAt.Length >= 16) ? target.SavedAt.Substring(5, 11).Replace("-", ".") : "所选时刻");
-            ShowHistoryHint("正在设为活跃记忆 " + ts + "…", false);
+
+            // 0ms 瞬时响应：立即切棋盘并平滑收起抽屉，抽屉彻底退场后播放完整落谱动画，磁盘留底与写盘在后台异步静默完成
+            ApplyLoadedSnapshotToUi(target);
+            DrawBoard();
+            if (tStatus != null) tStatus.Text = "已设为记忆 " + ts + " · 点「归位」可应用到桌面";
+            CloseHistory(false, delegate { AnimSave(); });
 
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
@@ -5745,21 +5950,13 @@ namespace MoShou
 
                     JsonStore.Save(System.IO.Path.Combine(workRoot, "layout_snapshot.json"), target);
 
-                    Dispatcher.BeginInvoke(new Action(delegate
-                    {
-                        CloseHistory(false);
-                        ApplyLoadedSnapshotToUi(target);
-                        DrawBoard();
-                        AnimSave();
-                        if (tStatus != null) tStatus.Text = "已设为记忆 " + ts + " · 点「归位」可应用到桌面";
-                        EndBusy();
-                    }));
+                    Dispatcher.BeginInvoke(new Action(delegate { EndBusy(); }));
                 }
                 catch (Exception ex)
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
-                        ShowHistoryHint("设为记忆失败 · " + ex.Message, true);
+                        if (tStatus != null) tStatus.Text = "设为记忆失败 · " + ex.Message;
                         EndBusy();
                     }));
                 }
@@ -5943,7 +6140,7 @@ namespace MoShou
             a.Completed += delegate
             {
                 if (guideOverlay != null) guideOverlay.Visibility = Visibility.Collapsed;
-                TrimMemory();
+                ScheduleTrimMemory();
             };
             guideOverlay.BeginAnimation(UIElement.OpacityProperty, a);
 
@@ -6274,7 +6471,7 @@ namespace MoShou
             {
                 veilLayer.Children.Clear();
                 wetLayer.Children.Clear();
-                TrimMemory();
+                ScheduleTrimMemory();
                 if (!seenGuide && MoShouApp.ShotDir == null)
                     Pause(140, delegate { OpenGuide(); });
             });
@@ -7191,7 +7388,7 @@ namespace MoShou
                             st.BeginAnimation(ScaleTransform.ScaleYProperty, gx);
                         }
                     }
-                    Pause(640, delegate { veilLayer.Children.Clear(); EndBusy(); TrimMemory(); });
+                    Pause(640, delegate { veilLayer.Children.Clear(); EndBusy(); ScheduleTrimMemory(); });
                 });
             });
         }
@@ -7265,7 +7462,7 @@ namespace MoShou
                 {
                     DoubleAnimation outA = new DoubleAnimation(0, h + 3, TimeSpan.FromMilliseconds(230));
                     outA.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
-                    outA.Completed += delegate { veilLayer.Children.Clear(); EndBusy(); TrimMemory(); };
+                    outA.Completed += delegate { veilLayer.Children.Clear(); EndBusy(); ScheduleTrimMemory(); };
                     ty.BeginAnimation(TranslateTransform.YProperty, outA);
                 });
             };
@@ -7624,8 +7821,8 @@ namespace MoShou
                         if (restoredDone.Count > 0)
                         {
                             SaveAbsorbJournal(workRoot, journal);
-                            // 轮询等待 Explorer 把刚移回桌面的图标真正创建进 ListView（最长 2500ms），再写入精确坐标
-                            WaitDesktopNamesState(expectedNames, true, 2500, 150);
+                            // 高频轮询（60ms）确认 Explorer 把吐回文件真正创建进 ListView 即刻放行
+                            WaitDesktopNamesState(expectedNames, true, 2200, 60);
                         }
                     }
 
