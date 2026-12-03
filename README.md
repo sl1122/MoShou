@@ -6,11 +6,11 @@
 *一款东方水墨美学的跨平台桌面图标布局记忆、实时棋盘布阵与精准归位工具（Windows & macOS）*
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Universal)-17160F?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
-[![Release](https://img.shields.io/badge/Release-v34-A93E30?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
-[![Size](https://img.shields.io/badge/Size-Windows%20~280KB%20%7C%20macOS%20~1MB-4E7A5C?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
-[![Privacy](https://img.shields.io/badge/Network-100%25%20Local%20%C2%B7%20Zero%20Telemetry-764D7C?style=flat-square)](#安全与克制)
+[![Release](https://img.shields.io/badge/Release-v40-A93E30?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
+[![Size](https://img.shields.io/badge/Size-Windows%20~270KB%20%7C%20macOS%20~1MB-4E7A5C?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
+[![Privacy](https://img.shields.io/badge/Privacy-Zero%20Telemetry%20%C2%B7%20Offline%20First-764D7C?style=flat-square)](#安全与克制)
 
-**[立即下载 Windows EXE & macOS DMG → Releases (v34)](https://github.com/sl1122/MoShou/releases/latest)**
+**[立即下载 Windows EXE & macOS DMG → Releases (v40)](https://github.com/sl1122/MoShou/releases/latest)**
 
 </div>
 
@@ -60,9 +60,13 @@
 - **内置桌面语义分区引擎（ZoneEngine）**：
   - 自动识别 **系统核心 / 通讯社交（微信、QQ、飞书、钉钉等）/ 办公创作 / 影音媒体 / 游戏娱乐 / 资料归档** 六大分区；
   - 按当前屏幕分辨率（`1080p / 2K / 4K / 带鱼屏`）提供 **「效率分治」「四隅六区」「左翼精排」** 一键预演阵型。
-- **历史回溯 & 任意中英文存址**：
-  - 点击「回溯」或三十日墨历刻痕，即可在棋盘上实时预览并切回任意历史时刻；
+- **历史回溯、常驻棋谱 & 可逆收纳吐回**：
+  - 点击「回溯」或三十日墨历刻痕，即可在棋盘上实时预览、永存为「常驻棋谱」或直接一键应用到桌面；
+  - 支持将此前收纳进文件夹的文件随历史棋谱一键安全吐回桌面原位，并内置列内「轻补位」优雅填补空位；
   - 支持自定义任意中英文路径存储快照与历史记录。
+- **无感在线更新与一键原地热更新（v40 新增）**：
+  - 启动后在后台静默检查新版本，发现新版时顶栏亮起克制的朱砂微胶囊提醒，绝不弹窗打扰；
+  - 宣纸 / 夜墨专属更新卡片支持水墨细流进度条、`SHA256` 完整性校验与一键原地热更新重启，完整保留全部布局记忆与常驻棋谱。
 
 ---
 
@@ -85,9 +89,9 @@
 
 ## 四、安全与克制
 
-- **纯本地单机运行**：零联网、零统计、零广告、后台零轮询。
-- **极低资源占用**：Windows 版原生 WPF 单文件仅 `200 KB` 左右，空闲自动收缩工作集内存；macOS 版采用原生 `Swift + AppKit + WKWebView`，整包仅 `1 MB`，关闭窗口自动退出无残留。
-- **数据安全**：除用户显式弹窗确认的「拖入文件夹收纳」外，本工具仅读写桌面图标坐标，绝不删除、改名或上传任何文件。
+- **本地优先、零遥测**：除启动时单向只读拉取 `version.json` 检查新版本外，零统计、零广告、零数据上传、后台零轮询；断网或完全离线环境下 100% 正常使用。
+- **极低资源占用**：Windows 版原生 WPF 单文件仅 `270 KB` 左右，空闲后台静默收缩工作集内存；macOS 版采用原生 `Swift + AppKit + WKWebView`，整包仅 `1 MB`，关闭窗口自动退出无残留。
+- **数据安全**：除用户显式弹窗确认的「拖入文件夹收纳 / 回溯吐回」外，本工具仅读写桌面图标坐标，绝不删除、改名或上传任何文件。
 
 ---
 

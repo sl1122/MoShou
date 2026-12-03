@@ -186,6 +186,46 @@ html.native-app .shell{width:100vw;height:100vh;max-width:none;border-radius:22p
 #veilCanvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:60}
 .intro-hide{opacity:0 !important}
 .fade-el{transition:opacity .35s cubic-bezier(.22,1,.36,1)}
+/* 顶栏新版本微胶囊与宣纸/夜墨更新卡片 */
+.update-pill{
+  display:none;align-items:center;gap:5px;padding:3px 9px 3px 8px;border-radius:10px;
+  border:1px solid rgba(169,62,48,.30);background:rgba(169,62,48,.08);
+  color:var(--verm);font-family:var(--serif);font-size:10px;cursor:pointer;
+  transition:transform .14s cubic-bezier(.22,1,.36,1),border-color .16s,opacity .28s;
+}
+[data-theme="dark"] .update-pill{color:var(--fg);background:rgba(196,88,69,.16);border-color:rgba(196,88,69,.42)}
+.update-pill:hover{border-color:var(--verm);transform:scale(1.04)}
+.update-pill:active{transform:scale(.95)}
+.update-pill .up-dot{width:5.5px;height:5.5px;border-radius:50%;background:var(--verm)}
+.update-overlay{
+  position:absolute;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;
+  background:rgba(23,22,15,.46);opacity:0;pointer-events:none;transition:opacity .2s ease;
+}
+[data-theme="dark"] .update-overlay{background:rgba(9,9,7,.68)}
+.update-overlay.open{opacity:1;pointer-events:auto}
+.update-card{
+  width:340px;border-radius:14px;background:var(--bg);border:1px solid var(--hair);
+  padding:18px 20px;transform:translateY(10px) scale(.95);
+  transition:transform .22s cubic-bezier(.22,1,.36,1);
+}
+.update-overlay.open .update-card{transform:translateY(0) scale(1)}
+.up-head{display:flex;align-items:center;justify-content:space-between}
+.up-title{display:flex;align-items:center;gap:8px;font-family:var(--serif);font-size:14px;font-weight:500;color:var(--fg)}
+.up-title i{width:7px;height:7px;border-radius:50%;background:var(--verm);display:inline-block}
+.up-badge{font-family:var(--mono);font-size:10px;color:var(--verm);padding:2px 8px;border-radius:8px;border:1px solid var(--hair);background:var(--card)}
+.up-sub{font-size:10px;color:var(--fg3);margin-top:6px}
+.up-notes{
+  margin-top:11px;padding:10px 12px;border-radius:9px;background:var(--card);border:1px solid var(--hair);
+  font-size:11px;line-height:1.65;color:var(--fg2);max-height:130px;overflow:auto;white-space:pre-line;
+}
+.up-acts{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
+.up-btn{
+  height:32px;border-radius:9px;border:1px solid var(--hair);background:transparent;color:var(--fg);
+  font-family:var(--serif);font-size:12px;cursor:pointer;transition:transform .12s,border-color .15s,background .15s;
+}
+.up-btn.pri{background:var(--pri-bg);border-color:var(--pri-bd);color:var(--pri-fg)}
+.up-btn:hover{border-color:var(--verm)}
+.up-btn:active{transform:scale(.965)}
 </style>
 </head>
 <body>
@@ -195,6 +235,9 @@ html.native-app .shell{width:100vw;height:100vh;max-width:none;border-radius:22p
       <div class="title-v"><span>墨</span><span>守</span></div>
       <div class="review-dot" id="reviewDot" title="使用指引与开场动画回顾">
         <div class="ring"><div class="core"></div></div>
+      </div>
+      <div class="update-pill" id="updatePill" title="发现新版本，点击查看更新内容">
+        <span class="up-dot"></span><span id="updatePillTxt">新版</span>
       </div>
     </div>
     <div class="head-right">
@@ -299,6 +342,20 @@ html.native-app .shell{width:100vw;height:100vh;max-width:none;border-radius:22p
     </div>
   </div>
 
+  <div class="update-overlay" id="updateOverlay">
+    <div class="update-card">
+      <div class="up-head">
+        <div class="up-title"><i></i><span>发现新版本</span></div>
+        <div class="up-badge" id="upBadge">v39 → v40</div>
+      </div>
+      <div class="up-sub">更新将保留您的全部布局记忆、常驻棋谱与收纳账本。</div>
+      <div class="up-notes" id="upNotes"></div>
+      <div class="up-acts">
+        <button class="up-btn pri" id="upBtnGo">前往下载新版</button>
+        <button class="up-btn" id="upBtnLater">稍后再说</button>
+      </div>
+    </div>
+  </div>
   <canvas id="veilCanvas"></canvas>
 </div>
 
@@ -1360,7 +1417,7 @@ async function init(){
     // 原生无边框窗口：空白宣纸与顶栏均可顺手拖动窗口
     shellEl.addEventListener("mousedown", e => {
       if (e.button !== 0) return;
-      if (e.target.closest("button,.ink-btn,.preset-chip,.link-cell,.glyph-close,.glyph-min,.review-dot,.leg-chip,.drawer,.dir-act,#boardCanvas,#calCanvas")) return;
+      if (e.target.closest("button,.ink-btn,.preset-chip,.link-cell,.glyph-close,.glyph-min,.review-dot,.update-pill,.update-overlay,.leg-chip,.drawer,.dir-act,#boardCanvas,#calCanvas")) return;
       nativeHost.postMessage("drag");
     });
   } else {
@@ -1395,7 +1452,36 @@ async function init(){
 
   layoutBoard(); renderCalendar();
   playIntro(true);
+  setTimeout(checkUpdateSilently, 2500);
 }
+
+let latestUpdateInfo = null;
+function parseVerNum(v){ const m = String(v||"").match(/(\d+)/); return m ? parseInt(m[1], 10) : 0; }
+async function checkUpdateSilently(){
+  try{
+    const r = await api("/api/check_update");
+    if (r && r.ok && parseVerNum(r.latest) > parseVerNum(r.current)){
+      latestUpdateInfo = r;
+      const pill = document.getElementById("updatePill");
+      document.getElementById("updatePillTxt").textContent = "新版 " + r.latest;
+      pill.style.display = "inline-flex";
+      pill.onclick = openUpdateCard;
+    }
+  }catch(_){}
+}
+function openUpdateCard(){
+  if (!latestUpdateInfo) return;
+  document.getElementById("upBadge").textContent = `${latestUpdateInfo.current} → ${latestUpdateInfo.latest}`;
+  document.getElementById("upNotes").textContent = latestUpdateInfo.notes || "• 优化桌面棋盘体验与跨平台同步。";
+  document.getElementById("updateOverlay").classList.add("open");
+}
+function closeUpdateCard(){ document.getElementById("updateOverlay").classList.remove("open"); }
+document.getElementById("upBtnLater").onclick = closeUpdateCard;
+document.getElementById("updateOverlay").onclick = e => { if (e.target.id === "updateOverlay") closeUpdateCard(); };
+document.getElementById("upBtnGo").onclick = () => {
+  if (latestUpdateInfo && latestUpdateInfo.macUrl) window.open(latestUpdateInfo.macUrl, "_blank");
+  closeUpdateCard();
+};
 init();
 </script>
 </body>
