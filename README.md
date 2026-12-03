@@ -8,6 +8,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(Universal)-17160F?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
 [![Release](https://img.shields.io/badge/Release-v40-A93E30?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
 [![Size](https://img.shields.io/badge/Size-Windows%20~270KB%20%7C%20macOS%20~1MB-4E7A5C?style=flat-square)](https://github.com/sl1122/MoShou/releases/latest)
+[![License](https://img.shields.io/badge/License-Personal%20%26%20Non--Commercial-8A5B33?style=flat-square)](./LICENSE)
 [![Privacy](https://img.shields.io/badge/Privacy-Zero%20Telemetry%20%C2%B7%20Offline%20First-764D7C?style=flat-square)](#安全与克制)
 
 **[立即下载 Windows EXE & macOS DMG → Releases (v40)](https://github.com/sl1122/MoShou/releases/latest)**
@@ -113,3 +114,11 @@ MoShou/
 └── .github/workflows/
     └── build-release.yml    # GitHub Actions 双端自动编译（EXE + DMG）
 ```
+
+---
+
+## 六、版权与使用许可
+
+- **著作权归属**：`Copyright © 2026 佘磊、黄圣坤、王鑫龙、苏珏颖`，保留所有权利（详见 [LICENSE](./LICENSE)）。
+- **个人免费使用**：欢迎所有个人用户免费下载使用、学习源码与技术交流。
+- **非商业约定**：未经著作权人书面许可，禁止用于任何商业用途、收费分发、换壳闭源二次打包、抹除署名，或用于二次申报软件著作权及各类竞赛。
