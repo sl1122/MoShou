@@ -767,6 +767,36 @@ namespace MoShou
         bool seenGuide = false;
         Snapshot previewSnap = null;
         string previewPath = null;
+        // 版本号：正常构建为 v40；带 /define:DEMO_OLD_VER 时编为 v39 用于实机演示自更新全链路
+#if DEMO_OLD_VER
+        const string APP_VERSION = "v39";
+#else
+        const string APP_VERSION = "v40";
+#endif
+        class UpdateInfo
+        {
+            public string Version = "";
+            public string Notes = "";
+            public string WinUrl = "";
+            public string WinMirrorUrl = "";
+            public string WinSha256 = "";
+            public string ReleasePage = "https://github.com/sl1122/MoShou/releases/latest";
+        }
+        UpdateInfo latestUpdate = null;
+        bool updateChecking = false;
+        bool updateDownloading = false;
+        bool updateFallbackBrowser = false;
+        Border updatePill;
+        TextBlock updatePillTxt;
+        ScaleTransform updatePillScale;
+        Grid updateOverlay;
+        Border updateCard;
+        ScaleTransform updateCardScale;
+        TranslateTransform updateCardMove;
+        TextBlock updateVerBadgeTxt, updateNotesTxt, updateProgLabel, updateProgPct, updatePrimaryTxt, updateCancelTxt;
+        Border updateProgWrap, updateProgFill;
+        double updateProgTrackW = 306;
+
         UIElement headerHost, boardHostEl, calHostEl, actionBarEl, statusLineEl, closeBtnEl, reviewDotEl;
         ScaleTransform reviewDotScale;
         List<UIElement> bottomPips = new List<UIElement>();
@@ -895,6 +925,15 @@ namespace MoShou
 
             KeyDown += delegate (object s, KeyEventArgs e)
             {
+                if (updateOverlay != null && updateOverlay.Visibility == Visibility.Visible)
+                {
+                    if (e.Key == Key.Escape && !updateDownloading)
+                    {
+                        CloseUpdateCard();
+                        e.Handled = true;
+                    }
+                    return;
+                }
                 if (confirmOverlay != null && confirmOverlay.Visibility == Visibility.Visible)
                 {
                     if (e.Key == Key.Enter || (!confirmIsPrompt && e.Key == Key.Y))
@@ -1569,7 +1608,8 @@ namespace MoShou
                 while (cur != null && cur != shell)
                 {
                     if (cur is InkButton || cur == board || cur is TextBox || cur is CheckBox
-                        || cur == historyOverlay || cur == dirOverlay || cur == guideOverlay || cur == confirmOverlay) return;
+                        || cur == historyOverlay || cur == dirOverlay || cur == guideOverlay
+                        || cur == confirmOverlay || cur == updateOverlay) return;
                     FrameworkElement fe = cur as FrameworkElement;
                     if (fe != null && fe.Cursor == Cursors.Hand) return;
                     cur = VisualTreeHelper.GetParent(cur);
@@ -1623,6 +1663,7 @@ namespace MoShou
             stack.Children.Add(GuideDrawer());
             stack.Children.Add(PresetHintCard());
             stack.Children.Add(ConfirmOverlay());
+            stack.Children.Add(UpdateOverlay());
             stack.Children.Add(Corners());
             // 拉伸手柄收在圆角内侧，不再刺出窗角
             stack.Children.Add(Grip());
@@ -1953,6 +1994,78 @@ namespace MoShou
                 OpenGuide();
             };
             h.Children.Add(reviewDot);
+
+            // 克制的顶栏新版本微胶囊（默认隐藏，检测到新版本后淡入 + 朱砂呼吸点，绝不强弹打扰）
+            updatePill = new Border();
+            updatePill.HorizontalAlignment = HorizontalAlignment.Left;
+            updatePill.VerticalAlignment = VerticalAlignment.Center;
+            updatePill.Margin = new Thickness(52, 0, 0, 0);
+            updatePill.Padding = new Thickness(8, 3, 9, 3);
+            updatePill.CornerRadius = new CornerRadius(10);
+            updatePill.BorderThickness = new Thickness(1);
+            updatePill.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0x22, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B)
+                : Ink.A(0x12, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B));
+            updatePill.BorderBrush = Ink.Br(Ink.A(Ink.Dark ? (byte)0x5C : (byte)0x42, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B));
+            updatePill.Cursor = Cursors.Hand;
+            updatePill.Visibility = Visibility.Collapsed;
+            updatePill.Opacity = 0;
+            updatePill.ToolTip = "发现新版本，点击查看更新内容";
+            updatePill.RenderTransformOrigin = new Point(0.5, 0.5);
+            updatePillScale = new ScaleTransform(1.0, 1.0);
+            updatePill.RenderTransform = updatePillScale;
+
+            StackPanel upSp = new StackPanel();
+            upSp.Orientation = Orientation.Horizontal;
+            upSp.VerticalAlignment = VerticalAlignment.Center;
+
+            Ellipse upDot = new Ellipse();
+            upDot.Width = 5.2;
+            upDot.Height = 5.2;
+            upDot.Fill = Ink.Br(Ink.Verm());
+            upDot.Margin = new Thickness(0, 0, 5, 0);
+            upDot.VerticalAlignment = VerticalAlignment.Center;
+            upSp.Children.Add(upDot);
+
+            updatePillTxt = new TextBlock();
+            updatePillTxt.Text = "新版";
+            updatePillTxt.FontFamily = Ink.Serif;
+            updatePillTxt.FontSize = 9.5;
+            updatePillTxt.VerticalAlignment = VerticalAlignment.Center;
+            updatePillTxt.Foreground = Ink.Br(Ink.Dark ? Ink.Fg() : Ink.Verm());
+            upSp.Children.Add(updatePillTxt);
+
+            updatePill.Child = upSp;
+            updatePill.MouseEnter += delegate
+            {
+                updatePill.BorderBrush = Ink.Br(Ink.Verm());
+                AnimatePressScale(updatePillScale, 1.04, 130);
+            };
+            updatePill.MouseLeave += delegate
+            {
+                updatePill.BorderBrush = Ink.Br(Ink.A(Ink.Dark ? (byte)0x5C : (byte)0x42, Ink.Verm().R, Ink.Verm().G, Ink.Verm().B));
+                AnimatePressScale(updatePillScale, 1.0, 130);
+            };
+            updatePill.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(updatePillScale, 0.95, 65);
+            };
+            updatePill.MouseLeftButtonUp += delegate (object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
+                AnimatePressScale(updatePillScale, 1.0, 130);
+                OpenUpdateCard();
+            };
+            h.Children.Add(updatePill);
+
+            // 若切换宣纸/夜墨材质时已有待更新信息，保持微胶囊可见
+            if (latestUpdate != null && CompareVersionTag(latestUpdate.Version, APP_VERSION) > 0)
+            {
+                updatePillTxt.Text = "新版 " + latestUpdate.Version;
+                updatePill.Visibility = Visibility.Visible;
+                updatePill.Opacity = 1.0;
+            }
 
             StackPanel meta = new StackPanel();
             meta.HorizontalAlignment = HorizontalAlignment.Right;
@@ -4874,14 +4987,22 @@ namespace MoShou
             dirMemTxt.Foreground = Ink.Br(Ink.Fg3());
             rowMem.Children.Add(dirMemTxt);
 
-            UIElement trimBtn = DirActionLink("释放内存", delegate
+            StackPanel memBtns = new StackPanel();
+            memBtns.Orientation = Orientation.Horizontal;
+            memBtns.VerticalAlignment = VerticalAlignment.Center;
+            memBtns.Children.Add(DirActionLink("检查更新", delegate
+            {
+                CloseDir();
+                CheckForUpdatesAsync(true);
+            }));
+            memBtns.Children.Add(DirActionLink("释放内存", delegate
             {
                 TrimMemory();
                 RefreshDirInfo();
                 if (tStatus != null) tStatus.Text = "已整理内存 · 当前 " + GetWorkingSetMB().ToString("0.0") + " MB";
-            });
-            Grid.SetColumn(trimBtn, 1);
-            rowMem.Children.Add(trimBtn);
+            }));
+            Grid.SetColumn(memBtns, 1);
+            rowMem.Children.Add(memBtns);
             Grid.SetRow(rowMem, 3);
             g.Children.Add(rowMem);
 
@@ -4930,7 +5051,7 @@ namespace MoShou
             string ex = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             if (dirExeTxt != null) { dirExeTxt.Text = ex; dirExeTxt.ToolTip = ex; }
             if (dirMemTxt != null)
-                dirMemTxt.Text = "当前内存 · " + GetWorkingSetMB().ToString("0.0") + " MB · 后台零轮询";
+                dirMemTxt.Text = "墨守 " + APP_VERSION + " · 内存 " + GetWorkingSetMB().ToString("0.0") + " MB · 零后台";
         }
 
         void OpenDir()
@@ -5290,6 +5411,594 @@ namespace MoShou
                 confirmCardScale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
                 confirmCardScale.BeginAnimation(ScaleTransform.ScaleYProperty, sy);
             }
+        }
+
+        // ---------- 宣纸 / 夜墨在线更新卡片与一键原地热更新 ----------
+        UIElement UpdateOverlay()
+        {
+            updateOverlay = new Grid();
+            updateOverlay.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0xAC, 0x09, 0x09, 0x07)
+                : Ink.A(0x74, 0x17, 0x16, 0x0F));
+            updateOverlay.Visibility = Visibility.Collapsed;
+            updateOverlay.Opacity = 0;
+            Panel.SetZIndex(updateOverlay, 92);
+            updateOverlay.MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e)
+            {
+                if (e.OriginalSource == updateOverlay && !updateDownloading)
+                {
+                    CloseUpdateCard();
+                    e.Handled = true;
+                }
+            };
+
+            updateCard = new Border();
+            updateCard.Width = 346;
+            updateCard.HorizontalAlignment = HorizontalAlignment.Center;
+            updateCard.VerticalAlignment = VerticalAlignment.Center;
+            updateCard.CornerRadius = new CornerRadius(14);
+            updateCard.Background = Ink.Br(Ink.Bg());
+            updateCard.BorderBrush = Ink.Br(Ink.A(Ink.Dark ? (byte)0x3A : (byte)0x28, Ink.Fg().R, Ink.Fg().G, Ink.Fg().B));
+            updateCard.BorderThickness = new Thickness(1);
+            updateCard.Padding = new Thickness(20, 18, 20, 18);
+            updateCard.RenderTransformOrigin = new Point(0.5, 0.5);
+            updateCardScale = new ScaleTransform(1.0, 1.0);
+            updateCardMove = new TranslateTransform(0, 0);
+            TransformGroup tg = new TransformGroup();
+            tg.Children.Add(updateCardScale);
+            tg.Children.Add(updateCardMove);
+            updateCard.RenderTransform = tg;
+
+            StackPanel sp = new StackPanel();
+
+            // 1. 顶部标题与版本跃迁徽章
+            Grid head = new Grid();
+            StackPanel leftHead = new StackPanel();
+            leftHead.Orientation = Orientation.Horizontal;
+            leftHead.VerticalAlignment = VerticalAlignment.Center;
+
+            Ellipse dot = new Ellipse();
+            dot.Width = 7.5;
+            dot.Height = 7.5;
+            dot.Fill = Ink.Br(Ink.Verm());
+            dot.Margin = new Thickness(0, 0, 8, 0);
+            dot.VerticalAlignment = VerticalAlignment.Center;
+            leftHead.Children.Add(dot);
+
+            TextBlock title = new TextBlock();
+            title.Text = "发现新版本";
+            title.FontFamily = Ink.Serif;
+            title.FontSize = 14.5;
+            title.FontWeight = FontWeights.Medium;
+            title.Foreground = Ink.Br(Ink.Fg());
+            leftHead.Children.Add(title);
+            head.Children.Add(leftHead);
+
+            Border verBadge = new Border();
+            verBadge.HorizontalAlignment = HorizontalAlignment.Right;
+            verBadge.VerticalAlignment = VerticalAlignment.Center;
+            verBadge.Padding = new Thickness(8, 2.5, 8, 2.5);
+            verBadge.CornerRadius = new CornerRadius(8);
+            verBadge.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0x1C, 0xFF, 0xFB, 0xF0)
+                : Ink.A(0x0D, 0x17, 0x16, 0x0F));
+            verBadge.BorderBrush = Ink.Br(Ink.Hair());
+            verBadge.BorderThickness = new Thickness(0.8);
+
+            updateVerBadgeTxt = new TextBlock();
+            updateVerBadgeTxt.FontFamily = Ink.Mono;
+            updateVerBadgeTxt.FontSize = 9.5;
+            updateVerBadgeTxt.Foreground = Ink.Br(Ink.Verm());
+            updateVerBadgeTxt.Text = APP_VERSION + " → v40";
+            verBadge.Child = updateVerBadgeTxt;
+            head.Children.Add(verBadge);
+            sp.Children.Add(head);
+
+            TextBlock sub = new TextBlock();
+            sub.Text = "更新将自动保留您的全部布局记忆、常驻棋谱与收纳账本。";
+            sub.FontSize = 10;
+            sub.Foreground = Ink.Br(Ink.Fg3());
+            sub.Margin = new Thickness(0, 6, 0, 0);
+            sp.Children.Add(sub);
+
+            // 2. 更新日志宣纸内卡
+            Border notesBox = new Border();
+            notesBox.Margin = new Thickness(0, 12, 0, 0);
+            notesBox.Padding = new Thickness(12, 10, 12, 10);
+            notesBox.CornerRadius = new CornerRadius(9);
+            notesBox.MaxHeight = 136;
+            notesBox.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0x16, 0xFF, 0xFB, 0xF0)
+                : Ink.A(0x0B, 0x17, 0x16, 0x0F));
+            notesBox.BorderBrush = Ink.Br(Ink.Hair());
+            notesBox.BorderThickness = new Thickness(0.8);
+
+            ScrollViewer sv = new ScrollViewer();
+            sv.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
+            sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            updateNotesTxt = new TextBlock();
+            updateNotesTxt.FontSize = 11;
+            updateNotesTxt.LineHeight = 18;
+            updateNotesTxt.TextWrapping = TextWrapping.Wrap;
+            updateNotesTxt.Foreground = Ink.Br(Ink.Fg2());
+            sv.Content = updateNotesTxt;
+            notesBox.Child = sv;
+            sp.Children.Add(notesBox);
+
+            // 3. 水墨细流进度区（下载时柔和展开）
+            updateProgWrap = new Border();
+            updateProgWrap.Margin = new Thickness(0, 12, 0, 0);
+            updateProgWrap.Visibility = Visibility.Collapsed;
+            StackPanel progSp = new StackPanel();
+
+            Grid progHead = new Grid();
+            updateProgLabel = new TextBlock();
+            updateProgLabel.Text = "正在连接更新源…";
+            updateProgLabel.FontSize = 10;
+            updateProgLabel.Foreground = Ink.Br(Ink.Fg2());
+            progHead.Children.Add(updateProgLabel);
+
+            updateProgPct = new TextBlock();
+            updateProgPct.Text = "0%";
+            updateProgPct.FontFamily = Ink.Mono;
+            updateProgPct.FontSize = 10;
+            updateProgPct.HorizontalAlignment = HorizontalAlignment.Right;
+            updateProgPct.Foreground = Ink.Br(Ink.Verm());
+            progHead.Children.Add(updateProgPct);
+            progSp.Children.Add(progHead);
+
+            Border track = new Border();
+            track.Height = 4.5;
+            track.Margin = new Thickness(0, 6, 0, 0);
+            track.CornerRadius = new CornerRadius(2.25);
+            track.Background = Ink.Br(Ink.Dark
+                ? Ink.A(0x22, 0xFF, 0xFB, 0xF0)
+                : Ink.A(0x14, 0x17, 0x16, 0x0F));
+            track.ClipToBounds = true;
+
+            updateProgFill = new Border();
+            updateProgFill.HorizontalAlignment = HorizontalAlignment.Left;
+            updateProgFill.Width = 0;
+            updateProgFill.CornerRadius = new CornerRadius(2.25);
+            LinearGradientBrush inkGrad = new LinearGradientBrush();
+            inkGrad.StartPoint = new Point(0, 0.5);
+            inkGrad.EndPoint = new Point(1, 0.5);
+            inkGrad.GradientStops.Add(new GradientStop(Ink.Dark ? Ink.C(0xD8, 0x67, 0x52) : Ink.Fg(), 0.0));
+            inkGrad.GradientStops.Add(new GradientStop(Ink.Verm(), 1.0));
+            updateProgFill.Background = inkGrad;
+            track.Child = updateProgFill;
+            progSp.Children.Add(track);
+
+            updateProgWrap.Child = progSp;
+            sp.Children.Add(updateProgWrap);
+
+            // 4. 底部操作双键
+            Grid btnRow = new Grid();
+            btnRow.Margin = new Thickness(0, 16, 0, 0);
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition());
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            btnRow.ColumnDefinitions.Add(new ColumnDefinition());
+
+            Border btnNow = MakeConfirmBtn(true, out updatePrimaryTxt, delegate { OnUpdatePrimaryClick(); });
+            updatePrimaryTxt.Text = "立即更新";
+            Grid.SetColumn(btnNow, 0);
+            btnRow.Children.Add(btnNow);
+
+            Border btnLater = MakeConfirmBtn(false, out updateCancelTxt, delegate
+            {
+                if (!updateDownloading) CloseUpdateCard();
+            });
+            updateCancelTxt.Text = "稍后再说";
+            Grid.SetColumn(btnLater, 2);
+            btnRow.Children.Add(btnLater);
+
+            sp.Children.Add(btnRow);
+            updateCard.Child = sp;
+            updateOverlay.Children.Add(updateCard);
+            return updateOverlay;
+        }
+
+        static int ParseVersionNum(string tag)
+        {
+            if (string.IsNullOrEmpty(tag)) return 0;
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(tag, "(\\d+)");
+            int n = 0;
+            if (m.Success) int.TryParse(m.Groups[1].Value, out n);
+            return n;
+        }
+
+        static int CompareVersionTag(string remoteTag, string localTag)
+        {
+            return ParseVersionNum(remoteTag).CompareTo(ParseVersionNum(localTag));
+        }
+
+        static string FetchHttpText(string url, int timeoutMs)
+        {
+            System.Net.ServicePointManager.SecurityProtocol =
+                (System.Net.SecurityProtocolType)3072 | System.Net.SecurityProtocolType.Tls;
+            System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "MoShou/" + APP_VERSION;
+            req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (Stream st = resp.GetResponseStream())
+            using (StreamReader sr = new StreamReader(st, System.Text.Encoding.UTF8))
+            {
+                return sr.ReadToEnd();
+            }
+        }
+
+        static UpdateInfo ParseUpdateManifest(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            string ver = JField(json, "version");
+            if (string.IsNullOrEmpty(ver)) ver = JField(json, "tag_name");
+            if (string.IsNullOrEmpty(ver)) return null;
+
+            UpdateInfo info = new UpdateInfo();
+            info.Version = ver;
+            string notes = JField(json, "notes");
+            if (string.IsNullOrEmpty(notes)) notes = JField(json, "body");
+            info.Notes = (notes ?? "").Replace("\\n", "\n").Replace("\\r", "");
+            if (string.IsNullOrEmpty(info.Notes))
+                info.Notes = "• 优化桌面棋盘交互流畅度与跨版本体验。";
+            info.WinUrl = JField(json, "win_url");
+            info.WinMirrorUrl = JField(json, "win_mirror_url");
+            info.WinSha256 = JField(json, "win_sha256");
+            string page = JField(json, "release_page");
+            if (string.IsNullOrEmpty(page)) page = JField(json, "html_url");
+            if (!string.IsNullOrEmpty(page)) info.ReleasePage = page;
+            return info;
+        }
+
+        void CheckForUpdatesAsync(bool manual)
+        {
+            if (updateChecking || updateDownloading) return;
+            updateChecking = true;
+            if (manual && tStatus != null) tStatus.Text = "正在检查新版本（当前 " + APP_VERSION + "）…";
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                UpdateInfo found = null;
+                string[] urls = new string[]
+                {
+                    "https://cdn.jsdelivr.net/gh/sl1122/MoShou@main/version.json?t=" + DateTime.UtcNow.Ticks,
+                    "https://raw.githubusercontent.com/sl1122/MoShou/main/version.json?t=" + DateTime.UtcNow.Ticks,
+                    "https://api.github.com/repos/sl1122/MoShou/releases/latest"
+                };
+
+                for (int i = 0; i < urls.Length; i++)
+                {
+                    try
+                    {
+                        string raw = FetchHttpText(urls[i], 4800);
+                        UpdateInfo parsed = ParseUpdateManifest(raw);
+                        if (parsed != null && !string.IsNullOrEmpty(parsed.Version))
+                        {
+                            found = parsed;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    updateChecking = false;
+                    if (found != null && CompareVersionTag(found.Version, APP_VERSION) > 0)
+                    {
+                        latestUpdate = found;
+                        ShowUpdatePill(found.Version);
+                        if (manual) OpenUpdateCard();
+                    }
+                    else if (manual)
+                    {
+                        if (tStatus != null)
+                        {
+                            tStatus.Text = (found != null)
+                                ? ("当前已是最新版本 · 墨守 " + APP_VERSION)
+                                : ("暂未连上更新源 · 当前 " + APP_VERSION + "（不影响本地使用）");
+                        }
+                    }
+                }));
+            });
+        }
+
+        void ShowUpdatePill(string ver)
+        {
+            if (updatePill == null || updatePillTxt == null) return;
+            updatePillTxt.Text = "新版 " + ver;
+            bool wasHidden = (updatePill.Visibility != Visibility.Visible);
+            updatePill.Visibility = Visibility.Visible;
+            if (wasHidden)
+            {
+                DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320));
+                fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                updatePill.BeginAnimation(UIElement.OpacityProperty, fade);
+
+                if (updatePillScale != null)
+                {
+                    DoubleAnimationUsingKeyFrames sc = new DoubleAnimationUsingKeyFrames();
+                    sc.KeyFrames.Add(new EasingDoubleKeyFrame(0.86, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+                    sc.KeyFrames.Add(new EasingDoubleKeyFrame(1.06, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(220)),
+                        new CubicEase { EasingMode = EasingMode.EaseOut }));
+                    sc.KeyFrames.Add(new EasingDoubleKeyFrame(1.0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(420)),
+                        new CubicEase { EasingMode = EasingMode.EaseInOut }));
+                    updatePillScale.BeginAnimation(ScaleTransform.ScaleXProperty, sc);
+                    updatePillScale.BeginAnimation(ScaleTransform.ScaleYProperty, sc);
+                }
+            }
+        }
+
+        void OpenUpdateCard()
+        {
+            if (updateOverlay == null || latestUpdate == null) return;
+            if (historyOverlay != null && historyOverlay.Visibility == Visibility.Visible) CloseHistory(true);
+            if (dirOverlay != null && dirOverlay.Visibility == Visibility.Visible) CloseDir();
+            if (guideOverlay != null && guideOverlay.Visibility == Visibility.Visible) CloseGuide(false, false);
+
+            updateFallbackBrowser = string.IsNullOrEmpty(latestUpdate.WinUrl) && string.IsNullOrEmpty(latestUpdate.WinMirrorUrl);
+            if (updateVerBadgeTxt != null) updateVerBadgeTxt.Text = APP_VERSION + " → " + latestUpdate.Version;
+            if (updateNotesTxt != null) updateNotesTxt.Text = latestUpdate.Notes;
+            if (updateProgWrap != null) updateProgWrap.Visibility = Visibility.Collapsed;
+            if (updateProgFill != null) updateProgFill.Width = 0;
+            if (updatePrimaryTxt != null) updatePrimaryTxt.Text = updateFallbackBrowser ? "前往下载" : "立即更新";
+            if (updateCancelTxt != null) updateCancelTxt.Text = "稍后再说";
+
+            updateOverlay.Visibility = Visibility.Visible;
+            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(200));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            updateOverlay.BeginAnimation(UIElement.OpacityProperty, fade);
+
+            if (updateCardScale != null)
+            {
+                DoubleAnimation sx = new DoubleAnimation(0.94, 1.0, TimeSpan.FromMilliseconds(220));
+                sx.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                updateCardScale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                updateCardScale.BeginAnimation(ScaleTransform.ScaleYProperty, sx);
+            }
+            if (updateCardMove != null)
+            {
+                DoubleAnimation my = new DoubleAnimation(12, 0, TimeSpan.FromMilliseconds(220));
+                my.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                updateCardMove.BeginAnimation(TranslateTransform.YProperty, my);
+            }
+        }
+
+        void CloseUpdateCard()
+        {
+            if (updateOverlay == null || updateOverlay.Visibility != Visibility.Visible) return;
+            DoubleAnimation fade = new DoubleAnimation(updateOverlay.Opacity, 0, TimeSpan.FromMilliseconds(150));
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+            fade.Completed += delegate
+            {
+                if (updateOverlay != null) updateOverlay.Visibility = Visibility.Collapsed;
+                ScheduleTrimMemory();
+            };
+            updateOverlay.BeginAnimation(UIElement.OpacityProperty, fade);
+
+            if (updateCardScale != null)
+            {
+                DoubleAnimation sx = new DoubleAnimation(1.0, 0.96, TimeSpan.FromMilliseconds(150));
+                sx.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+                updateCardScale.BeginAnimation(ScaleTransform.ScaleXProperty, sx);
+                updateCardScale.BeginAnimation(ScaleTransform.ScaleYProperty, sx);
+            }
+            if (updateCardMove != null)
+            {
+                DoubleAnimation my = new DoubleAnimation(0, 8, TimeSpan.FromMilliseconds(150));
+                my.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn };
+                updateCardMove.BeginAnimation(TranslateTransform.YProperty, my);
+            }
+        }
+
+        void OnUpdatePrimaryClick()
+        {
+            if (updateDownloading || latestUpdate == null) return;
+            if (updateFallbackBrowser)
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = latestUpdate.ReleasePage,
+                        UseShellExecute = true
+                    });
+                }
+                catch { }
+                CloseUpdateCard();
+                return;
+            }
+            StartSelfUpdateDownload(latestUpdate);
+        }
+
+        void SetUpdateProgressUi(double ratio, string label, string rightText)
+        {
+            if (ratio < 0) ratio = 0;
+            if (ratio > 1) ratio = 1;
+            if (updateProgLabel != null && label != null) updateProgLabel.Text = label;
+            if (updateProgPct != null && rightText != null) updateProgPct.Text = rightText;
+            if (updateProgFill != null)
+            {
+                double targetW = Math.Round(updateProgTrackW * ratio);
+                DoubleAnimation wa = new DoubleAnimation(targetW, TimeSpan.FromMilliseconds(120));
+                wa.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                updateProgFill.BeginAnimation(FrameworkElement.WidthProperty, wa);
+            }
+        }
+
+        static string ComputeSha256Hex(string path)
+        {
+            using (FileStream fs = File.OpenRead(path))
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        void StartSelfUpdateDownload(UpdateInfo info)
+        {
+            updateDownloading = true;
+            if (updateProgWrap != null) updateProgWrap.Visibility = Visibility.Visible;
+            if (updatePrimaryTxt != null) updatePrimaryTxt.Text = "正在下载…";
+            if (updateCancelTxt != null) updateCancelTxt.Text = "请稍候";
+            SetUpdateProgressUi(0.04, "正在连接更新节点…", "0%");
+
+            string currentExe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            int myPid = System.Diagnostics.Process.GetCurrentProcess().Id;
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string tmpExe = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MoShou_update_" + info.Version + ".exe");
+                List<string> dlUrls = new List<string>();
+                if (!string.IsNullOrEmpty(info.WinMirrorUrl)) dlUrls.Add(info.WinMirrorUrl);
+                if (!string.IsNullOrEmpty(info.WinUrl)) dlUrls.Add(info.WinUrl);
+
+                bool ok = false;
+                string lastErr = "下载源暂不可用";
+
+                for (int u = 0; u < dlUrls.Count && !ok; u++)
+                {
+                    try
+                    {
+                        if (File.Exists(tmpExe)) File.Delete(tmpExe);
+                        System.Net.ServicePointManager.SecurityProtocol =
+                            (System.Net.SecurityProtocolType)3072 | System.Net.SecurityProtocolType.Tls;
+                        System.Net.HttpWebRequest req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(dlUrls[u]);
+                        req.Method = "GET";
+                        req.Timeout = 10000;
+                        req.ReadWriteTimeout = 15000;
+                        req.UserAgent = "MoShou/" + APP_VERSION;
+
+                        using (System.Net.HttpWebResponse resp = (System.Net.HttpWebResponse)req.GetResponse())
+                        using (Stream netSt = resp.GetResponseStream())
+                        using (FileStream fs = new FileStream(tmpExe, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            long total = resp.ContentLength;
+                            byte[] buf = new byte[16384];
+                            long got = 0;
+                            int n;
+                            long lastTick = 0;
+                            while ((n = netSt.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                fs.Write(buf, 0, n);
+                                got += n;
+                                long nowTick = Environment.TickCount;
+                                if (nowTick - lastTick >= 65 || (total > 0 && got >= total))
+                                {
+                                    lastTick = nowTick;
+                                    double ratio = (total > 0) ? ((double)got / total) : Math.Min(0.92, got / 300000.0);
+                                    int pct = (int)Math.Round(ratio * 100);
+                                    string kb = (got / 1024).ToString() + " KB";
+                                    double capR = ratio;
+                                    string capRight = (total > 0 ? (pct + "% · ") : "") + kb;
+                                    Dispatcher.BeginInvoke(new Action(delegate
+                                    {
+                                        SetUpdateProgressUi(capR, "正在下载墨守 " + info.Version + "…", capRight);
+                                    }));
+                                }
+                            }
+                        }
+
+                        FileInfo fi = new FileInfo(tmpExe);
+                        if (!fi.Exists || fi.Length < 100000)
+                        {
+                            lastErr = "下载文件不完整";
+                            continue;
+                        }
+                        if (!string.IsNullOrEmpty(info.WinSha256))
+                        {
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                SetUpdateProgressUi(0.96, "正在校验文件完整性…", "96%");
+                            }));
+                            string actualHash = ComputeSha256Hex(tmpExe);
+                            if (!actualHash.Equals(info.WinSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                            {
+                                lastErr = "文件 SHA256 校验未通过";
+                                continue;
+                            }
+                        }
+                        ok = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastErr = ex.Message;
+                    }
+                }
+
+                if (!ok)
+                {
+                    try { if (File.Exists(tmpExe)) File.Delete(tmpExe); } catch { }
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        updateDownloading = false;
+                        updateFallbackBrowser = true;
+                        SetUpdateProgressUi(0, "自动下载未成功：" + lastErr, "重试");
+                        if (updatePrimaryTxt != null) updatePrimaryTxt.Text = "浏览器下载";
+                        if (updateCancelTxt != null) updateCancelTxt.Text = "稍后再说";
+                    }));
+                    return;
+                }
+
+                // 准备极简无窗 PowerShell 自替换脚本：等旧进程退出 → 原子覆盖当前 exe → 自动启动新版 → 自删脚本
+                try
+                {
+                    string ps1 = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "MoShou_apply_" + myPid + ".ps1");
+                    string escSrc = tmpExe.Replace("'", "''");
+                    string escDst = currentExe.Replace("'", "''");
+                    string escSelf = ps1.Replace("'", "''");
+                    string script =
+                        "for ($i=0; $i -lt 40; $i++) {\r\n" +
+                        "  if (-not (Get-Process -Id " + myPid + " -ErrorAction SilentlyContinue)) { break }\r\n" +
+                        "  Start-Sleep -Milliseconds 120\r\n" +
+                        "}\r\n" +
+                        "for ($j=0; $j -lt 15; $j++) {\r\n" +
+                        "  try { Copy-Item -LiteralPath '" + escSrc + "' -Destination '" + escDst + "' -Force; break }\r\n" +
+                        "  catch { Start-Sleep -Milliseconds 150 }\r\n" +
+                        "}\r\n" +
+                        "Remove-Item -LiteralPath '" + escSrc + "' -Force -ErrorAction SilentlyContinue\r\n" +
+                        "Start-Process -FilePath '" + escDst + "'\r\n" +
+                        "Remove-Item -LiteralPath '" + escSelf + "' -Force -ErrorAction SilentlyContinue\r\n";
+                    File.WriteAllText(ps1, script, new System.Text.UTF8Encoding(true));
+
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        SetUpdateProgressUi(1.0, "校验通过 · 正在焕新重启至 " + info.Version + "…", "100%");
+                        if (updatePrimaryTxt != null) updatePrimaryTxt.Text = "正在重启…";
+                        Pause(420, delegate
+                        {
+                            try
+                            {
+                                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo();
+                                psi.FileName = "powershell.exe";
+                                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"";
+                                psi.UseShellExecute = false;
+                                psi.CreateNoWindow = true;
+                                System.Diagnostics.Process.Start(psi);
+                            }
+                            catch { }
+                            FadeClose();
+                        });
+                    }));
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        updateDownloading = false;
+                        updateFallbackBrowser = true;
+                        SetUpdateProgressUi(0, "准备替换失败：" + ex.Message, "降级");
+                        if (updatePrimaryTxt != null) updatePrimaryTxt.Text = "浏览器下载";
+                        if (updateCancelTxt != null) updateCancelTxt.Text = "稍后再说";
+                    }));
+                }
+            });
         }
 
         void PopulateHistory()
@@ -6226,6 +6935,7 @@ namespace MoShou
             }
 
             if (MoShouApp.ShotDir != null) StartShot();
+            else Pause(2450, delegate { CheckForUpdatesAsync(false); });
         }
 
         // 获取某控件中心在 rootLayer 下的精确坐标，确保开场动画落点与界面严丝合缝

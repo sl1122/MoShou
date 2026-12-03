@@ -17,9 +17,11 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from datetime import datetime
 
+APP_VERSION = "v40"
 IS_MAC = platform.system() == "Darwin"
 APP_SUPPORT = os.path.expanduser("~/Library/Application Support/MoShou") if IS_MAC else os.path.join(os.path.dirname(os.path.abspath(__file__)), "_local_data")
 CONFIG_PATH = os.path.join(APP_SUPPORT, "config.json")
@@ -379,6 +381,32 @@ class MoShouHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/history":
             self.send_json({"ok": True, "root": root, "items": list_history(root)})
+            return
+
+        if path == "/api/check_update":
+            urls = [
+                f"https://cdn.jsdelivr.net/gh/sl1122/MoShou@main/version.json?t={int(time.time())}",
+                f"https://raw.githubusercontent.com/sl1122/MoShou/main/version.json?t={int(time.time())}",
+                "https://api.github.com/repos/sl1122/MoShou/releases/latest",
+            ]
+            for u in urls:
+                try:
+                    req = urllib.request.Request(u, headers={"User-Agent": f"MoShou/{APP_VERSION}"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    ver = data.get("version") or data.get("tag_name") or ""
+                    if ver:
+                        self.send_json({
+                            "ok": True,
+                            "current": APP_VERSION,
+                            "latest": ver,
+                            "notes": data.get("notes") or data.get("body") or "",
+                            "macUrl": data.get("mac_url") or data.get("release_page") or "https://github.com/sl1122/MoShou/releases/latest",
+                        })
+                        return
+                except Exception:
+                    continue
+            self.send_json({"ok": False, "current": APP_VERSION, "error": "暂未连上更新源"})
             return
 
         self.send_json({"ok": False, "error": "Not found"}, 404)

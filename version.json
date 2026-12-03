@@ -1,0 +1,10 @@
+{
+  "version": "v40",
+  "released_at": "2026-12-03",
+  "notes": "• 新增「无感在线更新」：启动自动静默检查，顶栏朱砂微胶囊克制提醒，绝不弹窗打扰\n• 全新宣纸 / 夜墨更新卡片：支持水墨细流实时进度条、SHA256 完整性校验与一键原地热更新重启\n• 抽屉「立即应用到桌面」现已打通文件夹一键吐回，并全面消除 UI 线程 GC 卡顿与丢动画",
+  "win_url": "https://github.com/sl1122/MoShou/releases/download/v40/MoShou-Windows-Portable.exe",
+  "win_mirror_url": "https://ghfast.top/https://github.com/sl1122/MoShou/releases/download/v40/MoShou-Windows-Portable.exe",
+  "win_sha256": "e2d4bf8e40738d2eccc8b3aa9885bce660bce98499cec5e774cf1efb6bcdaf2c",
+  "mac_url": "https://github.com/sl1122/MoShou/releases/latest",
+  "release_page": "https://github.com/sl1122/MoShou/releases/tag/v40"
+}
